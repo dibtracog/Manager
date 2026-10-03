@@ -75,6 +75,13 @@ export default function App() {
   // Selected task for Workstation inspection
   const [selectedTaskId, setSelectedTaskId] = useState(null);
 
+  // Workstation specific states
+  const [isWorkstationSidebarOpen, setIsWorkstationSidebarOpen] = useState(true);
+  const [isAddingPhase, setIsAddingPhase] = useState(false);
+  const [newPhaseName, setNewPhaseName] = useState('');
+  const [isVaultPickerOpen, setIsVaultPickerOpen] = useState(false);
+  const [viewerDoc, setViewerDoc] = useState(null); // { name, url, type }
+
   // Hidden file inputs
   const imageInputRef = useRef(null);
   const docInputRef = useRef(null);
@@ -271,11 +278,17 @@ export default function App() {
   const handleDocUpload = (e) => {
     const files = Array.from(e.target.files || []);
     files.forEach(file => {
-      setDocsDraft(prev => [...prev, {
-        id: Date.now() + Math.random().toString(),
-        name: file.name,
-        size: (file.size / 1024).toFixed(1) + ' KB'
-      }]);
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        setDocsDraft(prev => [...prev, {
+          id: Date.now() + Math.random().toString(),
+          name: file.name,
+          size: (file.size / 1024).toFixed(1) + ' KB',
+          type: file.type || (file.name.endsWith('.pdf') ? 'application/pdf' : file.name.endsWith('.svg') ? 'image/svg+xml' : 'text/plain'),
+          url: event.target.result
+        }]);
+      };
+      reader.readAsDataURL(file);
     });
     e.target.value = '';
   };
@@ -492,13 +505,13 @@ export default function App() {
       
       {/* ────────────────── BALANCED CLEAN HEADER ────────────────── */}
       <header className="border-b border-neutral-800 bg-black/90 backdrop-blur sticky top-0 z-50 px-6 py-3">
-        <div className="max-w-6xl mx-auto flex items-center justify-between">
+        <div className="relative max-w-6xl mx-auto flex items-center justify-between min-h-[44px]">
           
-          {/* Left Spacer for symmetry */}
-          <div className="w-24 hidden sm:block"></div>
+          {/* Left empty container to preserve flex balance */}
+          <div className="w-10"></div>
 
-          {/* Centered Segmented Navigation */}
-          <nav className="flex items-center gap-1 bg-neutral-950 p-1.5 rounded-xl border border-neutral-800 shadow-sm">
+          {/* Centered Segmented Navigation - Absolutely centered so it NEVER moves */}
+          <nav className="absolute left-1/2 -translate-x-1/2 flex items-center gap-1 bg-neutral-950 p-1.5 rounded-xl border border-neutral-800 shadow-sm z-20">
             <button 
               onClick={() => setActiveTab('feed')}
               className={`px-4 py-2 rounded-lg text-sm font-semibold transition ${
@@ -534,7 +547,7 @@ export default function App() {
           </nav>
 
           {/* Right Header Actions */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 z-10">
             {/* Toggle Directory Button */}
             {activeTab === 'feed' && (
               <button 
@@ -1233,98 +1246,625 @@ export default function App() {
           </div>
         )}
 
-        {/* ═══════════ TAB 2: WORKSTATION VIEW ═══════════ */}
+        {/* ═══════════ TAB 2: WORKSTATION VIEW (DEEP STUDIO) ═══════════ */}
         {activeTab === 'workstation' && (
-          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-6 min-h-[600px] flex flex-col gap-6">
-            <div className="flex items-center justify-between border-b border-neutral-800 pb-4">
-              <div>
-                <h2 className="text-2xl font-bold text-white">Workstation</h2>
-                <p className="text-sm text-neutral-400 mt-1">
-                  {selectedTaskId 
-                    ? `Inspecting: ${tasks.find(t => t.id === selectedTaskId)?.title || 'Task'}` 
-                    : "Select a task to focus on deeply"}
-                </p>
-              </div>
+          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-6 min-h-[720px] flex flex-col gap-5 shadow-2xl">
+            
+            {/* Top Bar inside Workstation (Clean, No Redundant Headings) */}
+            <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
+              <button 
+                onClick={() => setIsWorkstationSidebarOpen(!isWorkstationSidebarOpen)}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                  isWorkstationSidebarOpen 
+                    ? 'bg-neutral-800 text-white border-neutral-700' 
+                    : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-400 hover:text-white border-neutral-800'
+                }`}
+              >
+                {isWorkstationSidebarOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+                <span>Tasks ({tasks.length})</span>
+              </button>
+
               <button 
                 onClick={() => setActiveTab('feed')}
-                className="px-4 py-2 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 rounded-xl text-sm font-semibold transition"
+                className="px-4 py-1.5 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 rounded-xl text-xs sm:text-sm font-semibold transition"
               >
                 Back to Feed
               </button>
             </div>
 
-            {selectedTaskId ? (
-              (() => {
-                const current = tasks.find(t => t.id === selectedTaskId);
-                if (!current) return <p className="text-neutral-500">Task not found.</p>;
-                return (
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 flex-1">
-                    <div className="bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-4">
-                      <h3 className="font-bold text-base text-white">{current.title}</h3>
-                      <textarea 
-                        value={current.description || ''}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setTasks(prev => prev.map(t => t.id === current.id ? { ...t, description: val } : t));
-                          persistTask({ ...current, description: val });
-                        }}
-                        placeholder="Type notes and details for this task..."
-                        rows={8}
-                        className="w-full bg-neutral-950 text-white placeholder-neutral-600 text-sm p-4 rounded-xl border border-neutral-800 focus:outline-none focus:border-white leading-relaxed resize-none"
-                      />
-
-                      {/* Subtasks in Workstation */}
-                      <div className="space-y-2">
-                        {current.subtasks?.map(sub => (
-                          <div key={sub.id} className="flex items-center gap-2 text-sm text-neutral-300">
-                            <input 
-                              type="checkbox" 
-                              checked={sub.done} 
-                              onChange={() => handleToggleSubtask(current.id, sub.id)}
-                              className="h-4 w-4 rounded border-neutral-700 bg-black text-white" 
-                            />
-                            <span className={sub.done ? 'line-through text-neutral-500' : ''}>{sub.title}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-4 overflow-y-auto max-h-[550px]">
-                      <h3 className="font-bold text-base text-white border-b border-neutral-800 pb-2">Reference Dock</h3>
-                      
-                      {current.audioUrl && (
-                        <div className="bg-neutral-950 border border-neutral-800 p-4 rounded-xl">
-                          <h4 className="text-xs font-bold text-neutral-400 uppercase mb-2">Voice Recording</h4>
-                          <audio controls src={current.audioUrl} className="w-full" />
-                        </div>
-                      )}
-
-                      {current.images?.map((img, idx) => (
-                        <div key={idx} className="bg-neutral-950 border border-neutral-800 p-4 rounded-xl">
-                          <h4 className="text-xs font-bold text-neutral-400 uppercase mb-2">{img.name}</h4>
-                          <img src={img.url} alt={img.name} className="max-h-64 object-contain rounded-lg border border-neutral-800" />
-                        </div>
-                      ))}
-
-                      {current.documents?.map((doc, idx) => (
-                        <div key={idx} className="bg-neutral-950 border border-neutral-800 p-3 rounded-xl flex items-center justify-between">
-                          <span className="text-sm font-medium">{doc.name}</span>
-                          <span className="text-xs text-neutral-500">{doc.size}</span>
-                        </div>
-                      ))}
-                    </div>
+            {/* Main Workstation Layout */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 flex-1 items-start">
+              
+              {/* ── PANEL 1: TASK SELECTOR (TOGGLEABLE) ── */}
+              {isWorkstationSidebarOpen && (
+                <div className="lg:col-span-3 bg-black border border-neutral-800 rounded-xl p-3 flex flex-col gap-2.5 sticky top-20 max-h-[640px]">
+                  
+                  {/* Task search (no redundant heading) */}
+                  <div className="relative">
+                    <Search size={14} className="absolute left-3 top-2.5 text-neutral-500" />
+                    <input 
+                      type="text" 
+                      value={directorySearch}
+                      onChange={(e) => setDirectorySearch(e.target.value)}
+                      placeholder="Search tasks..."
+                      className="w-full bg-neutral-950 text-white placeholder-neutral-500 text-xs pl-8 pr-3 py-2 rounded-lg border border-neutral-800 focus:outline-none focus:border-white transition"
+                    />
                   </div>
-                );
-              })()
-            ) : (
-              <div className="flex-1 flex flex-col items-center justify-center text-neutral-500 gap-3 border border-neutral-800 rounded-xl p-12">
-                <Eye size={36} className="text-neutral-600" />
-                <p className="text-base font-semibold text-white">No task selected</p>
-                <p className="text-xs text-neutral-400 max-w-sm text-center">
-                  Click the eye icon on any task in the feed or directory to focus on it here.
-                </p>
-              </div>
-            )}
+
+                  {/* Filter chips */}
+                  <div className="flex items-center gap-1 text-[11px] bg-neutral-950 p-1 rounded-lg border border-neutral-800">
+                    <button 
+                      onClick={() => setDirectoryFilter('active')}
+                      className={`flex-1 py-1 rounded font-medium transition ${
+                        directoryFilter === 'active' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      Active
+                    </button>
+                    <button 
+                      onClick={() => setDirectoryFilter('completed')}
+                      className={`flex-1 py-1 rounded font-medium transition ${
+                        directoryFilter === 'completed' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      Done
+                    </button>
+                    <button 
+                      onClick={() => setDirectoryFilter('all')}
+                      className={`flex-1 py-1 rounded font-medium transition ${
+                        directoryFilter === 'all' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      All
+                    </button>
+                  </div>
+
+                  {/* Task List */}
+                  <div className="flex flex-col gap-1.5 overflow-y-auto max-h-[480px] pr-1">
+                    {directoryTasks.map(t => {
+                      const isSelected = selectedTaskId === t.id;
+                      const totalSteps = (t.subtasks || []).length + (t.phases || []).reduce((acc, p) => acc + (p.subtasks?.length || 0), 0);
+                      const doneSteps = (t.subtasks || []).filter(s => s.done).length + (t.phases || []).reduce((acc, p) => acc + (p.subtasks?.filter(s => s.done)?.length || 0), 0);
+                      
+                      return (
+                        <button
+                          key={t.id}
+                          onClick={() => setSelectedTaskId(t.id)}
+                          className={`text-left p-2.5 rounded-lg border transition flex flex-col gap-1 ${
+                            isSelected 
+                              ? 'bg-neutral-900 border-white text-white shadow-sm' 
+                              : 'bg-neutral-950/70 border-neutral-800/80 hover:border-neutral-700 text-neutral-300'
+                          }`}
+                        >
+                          <span className={`text-xs font-semibold truncate ${t.completed ? 'line-through text-neutral-500' : ''}`}>
+                            {t.title}
+                          </span>
+
+                          <div className="flex items-center justify-between text-[10px] text-neutral-500">
+                            <span>{formatTimeAgo(t.createdAt)}</span>
+                            {totalSteps > 0 && (
+                              <span className="font-mono">{doneSteps}/{totalSteps} steps</span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+
+                    {directoryTasks.length === 0 && (
+                      <div className="text-center py-6 text-neutral-500 text-xs">
+                        No tasks in this filter
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* ── PANEL 2 & 3: ACTIVE TASK WORKBENCH ── */}
+              {selectedTaskId ? (
+                (() => {
+                  const current = tasks.find(t => t.id === selectedTaskId);
+                  if (!current) return <p className="lg:col-span-9 text-neutral-500">Task not found.</p>;
+
+                  // Initialize phases if none exist
+                  const taskPhases = current.phases || (current.subtasks && current.subtasks.length > 0 ? [
+                    { id: 'default-p1', name: 'Checkpoints', subtasks: current.subtasks }
+                  ] : []);
+
+                  // Overall progress
+                  const allSubtasks = [
+                    ...(current.subtasks || []),
+                    ...taskPhases.flatMap(p => p.subtasks || [])
+                  ];
+                  const totalSubtasks = allSubtasks.length;
+                  const completedSubtasks = allSubtasks.filter(s => s.done).length;
+                  const progressPct = totalSubtasks > 0 ? Math.round((completedSubtasks / totalSubtasks) * 100) : 0;
+
+                  // Update task helper
+                  const updateCurrentTask = (patch) => {
+                    const updated = {
+                      ...current,
+                      ...patch,
+                      lastInteractedAt: Date.now()
+                    };
+                    persistTask(updated);
+                    setTasks(prev => prev.map(t => t.id === current.id ? updated : t));
+                  };
+
+                  const workbenchColSpan = isWorkstationSidebarOpen ? "lg:col-span-9" : "lg:col-span-12";
+
+                  return (
+                    <div className={`${workbenchColSpan} grid grid-cols-1 xl:grid-cols-12 gap-5 items-start`}>
+                      
+                      {/* CENTER: ACTION & PHASED ROADMAPS */}
+                      <div className="xl:col-span-7 bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-5 shadow-sm">
+                        
+                        {/* Task Title & Mark Done Button on the Top Right */}
+                        <div className="flex items-center justify-between gap-3 border-b border-neutral-800/80 pb-3">
+                          <input 
+                            type="text" 
+                            value={current.title}
+                            onChange={(e) => updateCurrentTask({ title: e.target.value })}
+                            className="flex-1 bg-transparent text-xl font-bold text-white focus:outline-none border-b border-transparent focus:border-neutral-700"
+                          />
+
+                          <button 
+                            onClick={() => updateCurrentTask({ completed: !current.completed, completedAt: !current.completed ? Date.now() : null })}
+                            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition shrink-0 ${
+                              current.completed 
+                                ? 'bg-white text-black border-white shadow' 
+                                : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
+                            }`}
+                          >
+                            <CheckCircle2 size={15} />
+                            <span>{current.completed ? "Done" : "Mark Done"}</span>
+                          </button>
+                        </div>
+
+                        {/* Overall Progress Bar */}
+                        {totalSubtasks > 0 && (
+                          <div className="flex flex-col gap-1.5">
+                            <div className="flex items-center justify-between text-xs text-neutral-400">
+                              <span>Overall Progress</span>
+                              <span className="font-mono text-white font-semibold">{completedSubtasks} of {totalSubtasks} steps ({progressPct}%)</span>
+                            </div>
+                            <div className="w-full bg-neutral-900 h-1.5 rounded-full overflow-hidden">
+                              <div 
+                                className="bg-white h-full transition-all duration-300"
+                                style={{ width: `${progressPct}%` }}
+                              ></div>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Phased Roadmaps Section */}
+                        <div className="flex flex-col gap-3.5">
+                          <div className="flex items-center justify-between">
+                            <h3 className="font-bold text-sm text-white uppercase tracking-wider">
+                              Phased Roadmaps
+                            </h3>
+
+                            {!isAddingPhase && (
+                              <button 
+                                onClick={() => setIsAddingPhase(true)}
+                                className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 transition flex items-center gap-1"
+                              >
+                                <Plus size={13} />
+                                <span>Add Phase</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {/* In-App Phase Creator (No Browser Prompt) */}
+                          {isAddingPhase && (
+                            <div className="bg-neutral-900 border border-neutral-700 p-2.5 rounded-xl flex items-center gap-2">
+                              <input 
+                                type="text"
+                                autoFocus
+                                value={newPhaseName}
+                                onChange={(e) => setNewPhaseName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && newPhaseName.trim()) {
+                                    const updatedPhases = [
+                                      ...taskPhases,
+                                      { id: 'phase-' + Date.now(), name: newPhaseName.trim(), subtasks: [] }
+                                    ];
+                                    updateCurrentTask({ phases: updatedPhases });
+                                    setNewPhaseName('');
+                                    setIsAddingPhase(false);
+                                  }
+                                  if (e.key === 'Escape') {
+                                    setIsAddingPhase(false);
+                                    setNewPhaseName('');
+                                  }
+                                }}
+                                placeholder="Phase title (e.g. Phase 2: Execution)..."
+                                className="flex-1 bg-black text-xs text-white px-3 py-1.5 rounded-lg border border-neutral-800 focus:outline-none focus:border-white"
+                              />
+                              <button 
+                                onClick={() => {
+                                  if (newPhaseName.trim()) {
+                                    const updatedPhases = [
+                                      ...taskPhases,
+                                      { id: 'phase-' + Date.now(), name: newPhaseName.trim(), subtasks: [] }
+                                    ];
+                                    updateCurrentTask({ phases: updatedPhases });
+                                    setNewPhaseName('');
+                                    setIsAddingPhase(false);
+                                  }
+                                }}
+                                className="px-3 py-1.5 bg-white text-black text-xs font-bold rounded-lg hover:bg-neutral-200"
+                              >
+                                Add
+                              </button>
+                              <button 
+                                onClick={() => {
+                                  setIsAddingPhase(false);
+                                  setNewPhaseName('');
+                                }}
+                                className="px-2 py-1.5 text-xs text-neutral-400 hover:text-white"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Phases List */}
+                          <div className="space-y-4">
+                            {taskPhases.map((phase, pIdx) => {
+                              const pTotal = phase.subtasks?.length || 0;
+                              const pDone = phase.subtasks?.filter(s => s.done)?.length || 0;
+
+                              return (
+                                <div key={phase.id || pIdx} className="bg-neutral-950 border border-neutral-800 rounded-xl p-3.5 flex flex-col gap-3">
+                                  <div className="flex items-center justify-between border-b border-neutral-900 pb-2">
+                                    <div className="flex items-center gap-2">
+                                      <span className="font-semibold text-xs text-white">{phase.name}</span>
+                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-neutral-900 text-neutral-400">
+                                        {pDone}/{pTotal}
+                                      </span>
+                                    </div>
+
+                                    <button 
+                                      onClick={() => {
+                                        if (confirm(`Remove phase "${phase.name}"?`)) {
+                                          const updatedPhases = taskPhases.filter((_, idx) => idx !== pIdx);
+                                          updateCurrentTask({ phases: updatedPhases });
+                                        }
+                                      }}
+                                      className="text-neutral-500 hover:text-red-400 p-1"
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  </div>
+
+                                  {/* Subtasks inside this phase */}
+                                  <div className="space-y-2">
+                                    {(phase.subtasks || []).map((st, sIdx) => (
+                                      <div key={st.id || sIdx} className="flex items-center justify-between gap-2 text-xs text-neutral-300 group">
+                                        <div className="flex items-center gap-2 min-w-0">
+                                          <input 
+                                            type="checkbox"
+                                            checked={st.done}
+                                            onChange={() => {
+                                              const updatedPhases = [...taskPhases];
+                                              updatedPhases[pIdx].subtasks[sIdx].done = !st.done;
+                                              updateCurrentTask({ phases: updatedPhases });
+                                            }}
+                                            className="h-3.5 w-3.5 rounded border-neutral-700 bg-black text-white cursor-pointer"
+                                          />
+                                          <span className={st.done ? 'line-through text-neutral-500 truncate' : 'truncate'}>
+                                            {st.title}
+                                          </span>
+                                        </div>
+
+                                        <button 
+                                          onClick={() => {
+                                            const updatedPhases = [...taskPhases];
+                                            updatedPhases[pIdx].subtasks = updatedPhases[pIdx].subtasks.filter((_, idx) => idx !== sIdx);
+                                            updateCurrentTask({ phases: updatedPhases });
+                                          }}
+                                          className="text-neutral-600 hover:text-red-400 opacity-0 group-hover:opacity-100 transition p-0.5"
+                                        >
+                                          <X size={12} />
+                                        </button>
+                                      </div>
+                                    ))}
+
+                                    {/* Add step input */}
+                                    <div className="flex gap-1.5 pt-1">
+                                      <input 
+                                        type="text" 
+                                        placeholder={`Add step to ${phase.name}...`}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter' && e.target.value.trim()) {
+                                            const updatedPhases = [...taskPhases];
+                                            if (!updatedPhases[pIdx].subtasks) updatedPhases[pIdx].subtasks = [];
+                                            updatedPhases[pIdx].subtasks.push({
+                                              id: Date.now().toString() + Math.random().toString(),
+                                              title: e.target.value.trim(),
+                                              done: false
+                                            });
+                                            updateCurrentTask({ phases: updatedPhases });
+                                            e.target.value = '';
+                                          }
+                                        }}
+                                        className="flex-1 bg-black text-xs text-white placeholder-neutral-600 px-2.5 py-1.5 rounded-lg border border-neutral-800 focus:outline-none focus:border-white"
+                                      />
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+
+                            {taskPhases.length === 0 && (
+                              <div className="text-center py-4 text-xs text-neutral-500 border border-dashed border-neutral-800 rounded-xl">
+                                No phases added. Click "Add Phase" above to organize steps.
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Notes & Markdown Canvas */}
+                        <div className="flex flex-col gap-2 pt-2 border-t border-neutral-800/80">
+                          <label className="text-xs font-bold text-white uppercase tracking-wider">
+                            Scratchpad & Notes
+                          </label>
+                          <textarea 
+                            value={current.description || ''}
+                            onChange={(e) => updateCurrentTask({ description: e.target.value })}
+                            placeholder="Type markdown notes, thoughts, instructions, or meeting context..."
+                            rows={8}
+                            className="w-full bg-neutral-950 text-white placeholder-neutral-600 text-xs sm:text-sm p-4 rounded-xl border border-neutral-800 focus:outline-none focus:border-white leading-relaxed resize-none font-mono"
+                          />
+                        </div>
+
+                      </div>
+
+                      {/* RIGHT: INTERACTIVE REFERENCE DOCK */}
+                      <div className="xl:col-span-5 bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-5 sticky top-20 max-h-[640px] overflow-y-auto">
+                        
+                        {/* Reference Dock Header with "+ Add Reference" from Vault */}
+                        <div className="flex items-center justify-between border-b border-neutral-800 pb-2.5">
+                          <h3 className="font-bold text-sm text-white uppercase tracking-wider flex items-center gap-2">
+                            <Paperclip size={15} />
+                            <span>Reference Dock</span>
+                          </h3>
+
+                          <button 
+                            onClick={() => setIsVaultPickerOpen(true)}
+                            title="Add existing reference from Vault"
+                            className="px-2.5 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-lg text-xs font-medium transition flex items-center gap-1.5"
+                          >
+                            <Plus size={13} />
+                            <span>Add Reference</span>
+                          </button>
+                        </div>
+
+                        {/* Audio Memos in Dock */}
+                        <div className="flex flex-col gap-2.5">
+                          <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
+                            <span>Audio Memos</span>
+                            
+                            <button 
+                              onClick={() => {
+                                if (isRecording) {
+                                  stopRecording();
+                                } else {
+                                  startRecording();
+                                }
+                              }}
+                              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition ${
+                                isRecording 
+                                  ? 'bg-red-500/20 text-red-400 border-red-500/40' 
+                                  : 'bg-neutral-900 text-neutral-300 hover:text-white border-neutral-800'
+                              }`}
+                            >
+                              <Mic size={12} />
+                              <span>{isRecording ? "Stop" : "+ Record"}</span>
+                            </button>
+                          </div>
+
+                          {isRecording && (
+                            <div className="p-2.5 bg-neutral-950 border border-neutral-800 rounded-lg flex items-center justify-between text-xs text-white animate-pulse">
+                              <span>Recording ({recordingSeconds}s)...</span>
+                              <button 
+                                onClick={() => {
+                                  stopRecording();
+                                  setTimeout(() => {
+                                    if (audioDraft) {
+                                      updateCurrentTask({
+                                        audioUrl: audioDraft.url,
+                                        audioDuration: audioDraft.duration
+                                      });
+                                    }
+                                  }, 300);
+                                }} 
+                                className="text-xs bg-white text-black px-2 py-0.5 rounded font-bold"
+                              >
+                                Save
+                              </button>
+                            </div>
+                          )}
+
+                          {current.audioUrl ? (
+                            <div className="p-3 bg-neutral-950 border border-neutral-800 rounded-xl flex flex-col gap-2">
+                              <div className="flex items-center justify-between text-xs text-white">
+                                <span className="font-semibold">Voice Memo</span>
+                                <span className="text-neutral-500">({current.audioDuration || 1}s)</span>
+                              </div>
+                              <audio controls src={current.audioUrl} className="w-full h-8" />
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-neutral-500">No voice note attached.</p>
+                          )}
+                        </div>
+
+                        {/* Documents & PDFs with In-App Viewer */}
+                        <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
+                          <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
+                            <span>Documents & PDFs</span>
+                            <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
+                              + Upload Doc
+                              <input 
+                                type="file" 
+                                accept=".pdf,.doc,.docx,.txt,.svg"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  if (file) {
+                                    const reader = new FileReader();
+                                    reader.onload = (ev) => {
+                                      const updatedDocs = [
+                                        ...(current.documents || []),
+                                        {
+                                          id: Date.now().toString(),
+                                          name: file.name,
+                                          size: (file.size / 1024).toFixed(1) + ' KB',
+                                          type: file.type || (file.name.endsWith('.pdf') ? 'application/pdf' : file.name.endsWith('.svg') ? 'image/svg+xml' : 'text/plain'),
+                                          url: ev.target.result
+                                        }
+                                      ];
+                                      updateCurrentTask({ documents: updatedDocs });
+                                    };
+                                    reader.readAsDataURL(file);
+                                  }
+                                  e.target.value = '';
+                                }}
+                              />
+                            </label>
+                          </div>
+
+                          {current.documents && current.documents.length > 0 ? (
+                            <div className="space-y-2">
+                              {current.documents.map((doc, idx) => (
+                                <div 
+                                  key={idx} 
+                                  onClick={() => setViewerDoc(doc)}
+                                  className="p-2.5 bg-neutral-950 border border-neutral-800 hover:border-neutral-700 rounded-lg flex items-center justify-between text-xs cursor-pointer transition group"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <Paperclip size={13} className="text-neutral-400 shrink-0 group-hover:text-white" />
+                                    <span className="truncate text-white font-medium group-hover:underline">{doc.name}</span>
+                                  </div>
+                                  <span className="text-[10px] text-neutral-500 shrink-0 ml-2">Click to view</span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-neutral-500">No documents attached.</p>
+                          )}
+                        </div>
+
+                        {/* Images & Photos in Dock */}
+                        <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
+                          <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
+                            <span>Images & Photos</span>
+                            <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
+                              + Upload Image
+                              <input 
+                                type="file" 
+                                accept="image/*,.svg"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  if (file) {
+                                    const reader = new FileReader();
+                                    reader.onload = (ev) => {
+                                      const updatedImages = [
+                                        ...(current.images || []),
+                                        {
+                                          id: Date.now().toString(),
+                                          name: file.name,
+                                          url: ev.target.result
+                                        }
+                                      ];
+                                      updateCurrentTask({ images: updatedImages });
+                                    };
+                                    reader.readAsDataURL(file);
+                                  }
+                                  e.target.value = '';
+                                }}
+                              />
+                            </label>
+                          </div>
+
+                          {current.images && current.images.length > 0 ? (
+                            <div className="grid grid-cols-2 gap-2">
+                              {current.images.map((img, idx) => (
+                                <img 
+                                  key={idx}
+                                  src={img.url}
+                                  alt={img.name}
+                                  onClick={() => setLightboxImageUrl(img.url)}
+                                  className="h-24 w-full object-cover rounded-lg border border-neutral-800 hover:border-neutral-600 cursor-pointer transition"
+                                />
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-neutral-500">No images attached.</p>
+                          )}
+                        </div>
+
+                        {/* Video Links in Dock */}
+                        <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
+                          <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
+                            <span>Video Reference</span>
+                            <button 
+                              onClick={() => {
+                                const link = prompt('Enter YouTube or Loom video URL:');
+                                if (link && link.trim()) {
+                                  updateCurrentTask({ videoLink: link.trim() });
+                                }
+                              }}
+                              className="px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition"
+                            >
+                              {current.videoLink ? "Edit Link" : "+ Add Link"}
+                            </button>
+                          </div>
+
+                          {current.videoLink && getYouTubeId(current.videoLink) && (
+                            <div className="rounded-lg overflow-hidden aspect-video border border-neutral-800 bg-black">
+                              <iframe 
+                                src={`https://www.youtube.com/embed/${getYouTubeId(current.videoLink)}`}
+                                title="Video"
+                                className="w-full h-full"
+                                allowFullScreen
+                              />
+                            </div>
+                          )}
+
+                          {current.videoLink && !getYouTubeId(current.videoLink) && (
+                            <a 
+                              href={current.videoLink} 
+                              target="_blank" 
+                              rel="noopener noreferrer"
+                              className="text-xs text-neutral-300 hover:text-white underline truncate"
+                            >
+                              {current.videoLink}
+                            </a>
+                          )}
+
+                          {!current.videoLink && (
+                            <p className="text-[11px] text-neutral-500">No video attached.</p>
+                          )}
+                        </div>
+
+                      </div>
+
+                    </div>
+                  );
+                })()
+              ) : (
+                <div className={`${isWorkstationSidebarOpen ? "lg:col-span-9" : "lg:col-span-12"} flex flex-col items-center justify-center text-neutral-500 gap-3 border border-dashed border-neutral-800 rounded-xl p-16 text-center`}>
+                  <Eye size={36} className="text-neutral-600" />
+                  <p className="text-base font-semibold text-white">Select a task from the list</p>
+                  <p className="text-xs text-neutral-400 max-w-sm">
+                    Click any task in the sidebar to open its phased roadmap, scratchpad notes, and reference dock.
+                  </p>
+                </div>
+              )}
+
+            </div>
           </div>
         )}
 
@@ -1415,6 +1955,209 @@ export default function App() {
             >
               <X size={18} />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* ────────────────── IN-APP DOCUMENT VIEWER MODAL ────────────────── */}
+      {viewerDoc && (
+        <div 
+          className="fixed inset-0 bg-black/90 backdrop-blur-sm z-50 flex items-center justify-center p-4 sm:p-6"
+          onClick={() => setViewerDoc(null)}
+        >
+          <div 
+            className="bg-neutral-950 border border-neutral-800 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Viewer Header */}
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-neutral-800 bg-neutral-900/60">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Paperclip size={16} className="text-neutral-400 shrink-0" />
+                <span className="font-bold text-sm text-white truncate">{viewerDoc.name}</span>
+                <span className="text-[10px] bg-neutral-800 px-2 py-0.5 rounded text-neutral-400 font-mono">
+                  {viewerDoc.size || 'In-App Preview'}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {viewerDoc.url && (
+                  <a 
+                    href={viewerDoc.url} 
+                    download={viewerDoc.name}
+                    className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white text-xs flex items-center gap-1 transition"
+                  >
+                    <Download size={14} />
+                    <span className="hidden sm:inline">Save</span>
+                  </a>
+                )}
+                <button 
+                  onClick={() => setViewerDoc(null)}
+                  className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-400 hover:text-white transition"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            {/* Viewer Content Area */}
+            <div className="flex-1 p-4 bg-black overflow-auto flex items-center justify-center min-h-[500px]">
+              {viewerDoc.url ? (
+                viewerDoc.name.endsWith('.svg') || viewerDoc.type?.includes('svg') || viewerDoc.type?.includes('image') ? (
+                  <img src={viewerDoc.url} alt={viewerDoc.name} className="max-h-[75vh] max-w-full object-contain rounded-lg" />
+                ) : (
+                  <iframe 
+                    src={viewerDoc.url} 
+                    title={viewerDoc.name}
+                    className="w-full h-[75vh] rounded-xl border border-neutral-800 bg-neutral-900"
+                  />
+                )
+              ) : (
+                <div className="text-center p-8 text-neutral-500 text-sm">
+                  <p>Document preview unavailable for this format.</p>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ────────────────── VAULT REFERENCE PICKER MODAL ────────────────── */}
+      {isVaultPickerOpen && (
+        <div 
+          className="fixed inset-0 bg-black/85 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+          onClick={() => setIsVaultPickerOpen(false)}
+        >
+          <div 
+            className="bg-neutral-950 border border-neutral-800 rounded-2xl w-full max-w-xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl p-5 gap-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
+              <div>
+                <h3 className="font-bold text-base text-white">Add Reference from Vault</h3>
+                <p className="text-xs text-neutral-400 mt-0.5">Select any existing file or recording to link to this task</p>
+              </div>
+              <button 
+                onClick={() => setIsVaultPickerOpen(false)}
+                className="p-1.5 text-neutral-400 hover:text-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Vault items list */}
+            <div className="flex-1 overflow-y-auto space-y-4 max-h-[460px] pr-1">
+              
+              {/* Documents in Vault */}
+              <div>
+                <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Documents & PDFs</span>
+                <div className="space-y-1.5">
+                  {tasks.flatMap(t => (t.documents || []).map(d => ({ ...d, sourceTask: t.title }))).map((doc, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => {
+                        if (selectedTaskId) {
+                          const current = tasks.find(t => t.id === selectedTaskId);
+                          if (current) {
+                            const updatedDocs = [...(current.documents || []), doc];
+                            const updated = { ...current, documents: updatedDocs, lastInteractedAt: Date.now() };
+                            persistTask(updated);
+                            setTasks(prev => prev.map(t => t.id === current.id ? updated : t));
+                          }
+                        }
+                        setIsVaultPickerOpen(false);
+                      }}
+                      className="w-full text-left p-2.5 bg-black border border-neutral-800 hover:border-neutral-600 rounded-xl flex items-center justify-between text-xs transition group"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Paperclip size={13} className="text-neutral-400 group-hover:text-white" />
+                        <span className="font-medium text-white truncate">{doc.name}</span>
+                        <span className="text-[10px] text-neutral-500">from {doc.sourceTask}</span>
+                      </div>
+                      <span className="text-[11px] text-indigo-400 font-semibold shrink-0 ml-2">+ Link</span>
+                    </button>
+                  ))}
+
+                  {tasks.reduce((acc, t) => acc + (t.documents?.length || 0), 0) === 0 && (
+                    <p className="text-[11px] text-neutral-600 pl-1">No documents in vault</p>
+                  )}
+                </div>
+              </div>
+
+              {/* Images in Vault */}
+              <div className="pt-2 border-t border-neutral-900">
+                <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Images & Photos</span>
+                <div className="grid grid-cols-3 gap-2">
+                  {tasks.flatMap(t => (t.images || []).map(img => ({ ...img, sourceTask: t.title }))).map((img, idx) => (
+                    <div 
+                      key={idx}
+                      onClick={() => {
+                        if (selectedTaskId) {
+                          const current = tasks.find(t => t.id === selectedTaskId);
+                          if (current) {
+                            const updatedImgs = [...(current.images || []), img];
+                            const updated = { ...current, images: updatedImgs, lastInteractedAt: Date.now() };
+                            persistTask(updated);
+                            setTasks(prev => prev.map(t => t.id === current.id ? updated : t));
+                          }
+                        }
+                        setIsVaultPickerOpen(false);
+                      }}
+                      className="relative group cursor-pointer border border-neutral-800 hover:border-neutral-600 rounded-lg overflow-hidden h-20"
+                    >
+                      <img src={img.url} alt="" className="w-full h-full object-cover" />
+                      <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex items-center justify-center text-xs font-bold text-white transition">
+                        + Link
+                      </div>
+                    </div>
+                  ))}
+
+                  {tasks.reduce((acc, t) => acc + (t.images?.length || 0), 0) === 0 && (
+                    <p className="text-[11px] text-neutral-600 pl-1 col-span-3">No images in vault</p>
+                  )}
+                </div>
+              </div>
+
+              {/* Audio Memos in Vault */}
+              <div className="pt-2 border-t border-neutral-900">
+                <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Voice Memos</span>
+                <div className="space-y-1.5">
+                  {tasks.filter(t => t.audioUrl).map((t, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => {
+                        if (selectedTaskId) {
+                          const current = tasks.find(t => t.id === selectedTaskId);
+                          if (current) {
+                            const updated = { 
+                              ...current, 
+                              audioUrl: t.audioUrl, 
+                              audioDuration: t.audioDuration,
+                              lastInteractedAt: Date.now() 
+                            };
+                            persistTask(updated);
+                            setTasks(prev => prev.map(item => item.id === current.id ? updated : item));
+                          }
+                        }
+                        setIsVaultPickerOpen(false);
+                      }}
+                      className="w-full text-left p-2.5 bg-black border border-neutral-800 hover:border-neutral-600 rounded-xl flex items-center justify-between text-xs transition group"
+                    >
+                      <div className="flex items-center gap-2 truncate">
+                        <Mic size={13} className="text-neutral-400 group-hover:text-white" />
+                        <span className="font-medium text-white truncate">{t.title} ({t.audioDuration || 1}s)</span>
+                      </div>
+                      <span className="text-[11px] text-indigo-400 font-semibold shrink-0 ml-2">+ Link</span>
+                    </button>
+                  ))}
+
+                  {tasks.filter(t => t.audioUrl).length === 0 && (
+                    <p className="text-[11px] text-neutral-600 pl-1">No audio recordings in vault</p>
+                  )}
+                </div>
+              </div>
+
+            </div>
           </div>
         </div>
       )}

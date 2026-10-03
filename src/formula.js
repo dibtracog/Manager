@@ -4,25 +4,43 @@
 export function calculateRelevanceScore(task) {
   let score = 10.0; // Base score
 
-  // 1. Downvotes: Direct, powerful impact
-  // Each downvote dramatically drops the task's priority so it demotes immediately
+  // 1. Cognitive State Flags (from Layer 2 Workstation)
+  // Blocked / Waiting tasks are heavily suppressed from daily focus
+  if (task.state === 'blocked') {
+    return 0.1; // Drops off the daily focus feed completely
+  }
+  if (task.state === 'milestone') {
+    score += 5.0; // Milestones get extra prominence
+  }
+
+  // 2. Downvotes: Direct, powerful impact
   if (task.downvotes && task.downvotes > 0) {
     score -= task.downvotes * 15.0;
   }
 
-  // 2. Information Weight (W) - Richness signals importance
+  // 3. Information Weight (W) - Richness signals importance
   if (task.audioUrl) score += 8.0;
   if (task.documents && task.documents.length > 0) score += 6.0;
   if (task.images && task.images.length > 0) score += 5.0;
   if (task.videoLink) score += 5.0;
   
-  const subtasks = task.subtasks || [];
-  score += subtasks.length * 1.5;
+  // Calculate subtasks from either phases or flat subtasks
+  let totalSubtasks = (task.subtasks || []).length;
+  let completedSubtasks = (task.subtasks || []).filter(s => s.done).length;
 
-  // 3. Momentum Bonus (M) - The Zeigarnik Effect
-  // If at least one subtask is checked off and some remain incomplete
-  const completedSubtasks = subtasks.filter(s => s.done).length;
-  if (subtasks.length > 0 && completedSubtasks > 0 && completedSubtasks < subtasks.length) {
+  if (task.phases && task.phases.length > 0) {
+    task.phases.forEach(p => {
+      if (p.subtasks) {
+        totalSubtasks += p.subtasks.length;
+        completedSubtasks += p.subtasks.filter(s => s.done).length;
+      }
+    });
+  }
+
+  score += totalSubtasks * 1.5;
+
+  // 4. Momentum Bonus (M) - The Zeigarnik Effect
+  if (totalSubtasks > 0 && completedSubtasks > 0 && completedSubtasks < totalSubtasks) {
     score += 10.0; // High active momentum for started tasks
   }
 
@@ -30,7 +48,7 @@ export function calculateRelevanceScore(task) {
     score += Math.min(4.0, task.description.trim().length / 40);
   }
 
-  // 4. Time Decay (T) - Cooling curve over days
+  // 5. Time Decay (T) - Cooling curve over days
   const now = Date.now();
   const lastActive = task.lastInteractedAt || task.createdAt || now;
   const deltaHours = Math.max(0, (now - lastActive) / (1000 * 60 * 60));
