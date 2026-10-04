@@ -39,7 +39,12 @@ import {
   Code,
   FileText,
   Volume2,
-  Minus
+  Minus,
+  Link,
+  Filter,
+  HardDrive,
+  LayoutGrid,
+  ListFilter
 } from 'lucide-react';
 import { 
   getAllTasksFromDB, 
@@ -908,6 +913,236 @@ function FloatingStudioWindow({ item, onClose }) {
   );
 }
 
+// Unified Vault Asset Card (Grid View)
+function VaultAssetCard({ item, onPreview, onDelete, onLinkToTask, onJumpToTask }) {
+  const isDoc = item.category === 'document';
+  const isAudio = item.category === 'audio';
+  const isImg = item.category === 'image';
+  const isVid = item.category === 'video';
+
+  return (
+    <div className="bg-black border border-neutral-800 hover:border-neutral-700 rounded-xl overflow-hidden flex flex-col justify-between transition group shadow-sm hover:shadow-md">
+      
+      {/* Media / Visual Preview Header */}
+      <div className="relative bg-neutral-950 border-b border-neutral-800/80">
+        {isImg ? (
+          <div className="h-36 overflow-hidden cursor-pointer relative" onClick={onPreview}>
+            <img src={item.url} alt={item.name} className="w-full h-full object-cover group-hover:scale-105 transition duration-300" />
+            <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center text-xs font-semibold text-white transition">
+              Preview
+            </div>
+          </div>
+        ) : isVid ? (
+          <div className="h-36 flex flex-col items-center justify-center p-3 cursor-pointer bg-neutral-900/40" onClick={onPreview}>
+            <Video size={32} className="text-neutral-400 group-hover:text-white transition mb-1" />
+            <span className="text-[11px] text-neutral-400 font-mono">Video Link / File</span>
+          </div>
+        ) : isAudio ? (
+          <div className="p-3.5 flex flex-col gap-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[10px] uppercase font-bold tracking-wider text-neutral-400 flex items-center gap-1">
+                <Volume2 size={12} />
+                <span>Voice Memo</span>
+              </span>
+              {item.duration > 0 && (
+                <span className="text-[10px] font-mono text-neutral-400 bg-neutral-900 px-1.5 py-0.5 rounded">
+                  {item.duration}s
+                </span>
+              )}
+            </div>
+            <audio controls src={item.url} className="w-full h-8 mt-1" />
+          </div>
+        ) : (
+          <div className="h-32 flex flex-col items-center justify-center p-4 cursor-pointer bg-neutral-900/30" onClick={onPreview}>
+            <FileText size={32} className="text-neutral-400 group-hover:text-white transition mb-1" />
+            <span className="text-[11px] font-medium text-neutral-400 font-mono">{item.size || 'Document'}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Card Info & Details */}
+      <div className="p-3.5 flex flex-col gap-2.5 flex-1">
+        <div className="min-w-0">
+          <div 
+            onClick={onPreview}
+            className="text-xs font-bold text-white truncate cursor-pointer hover:underline" 
+            title={item.name}
+          >
+            {item.name || 'Untitled Asset'}
+          </div>
+          <div className="text-[10px] text-neutral-500 mt-0.5 flex items-center gap-1.5">
+            <span className="capitalize">{item.category}</span>
+            {item.size && <span>• {item.size}</span>}
+          </div>
+        </div>
+
+        {/* Linked Tasks Badges */}
+        <div className="flex flex-wrap gap-1 mt-auto pt-1">
+          {item.linkedTasks && item.linkedTasks.length > 0 ? (
+            item.linkedTasks.map(t => (
+              <button
+                key={t.id}
+                onClick={() => onJumpToTask(t.id)}
+                className="text-[10px] bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white px-2 py-0.5 rounded border border-neutral-800 flex items-center gap-1 transition max-w-full truncate"
+                title={`Linked to task "${t.title}". Click to open in Workstation.`}
+              >
+                <Link size={9} className="shrink-0 text-neutral-400" />
+                <span className="truncate">{t.title}</span>
+              </button>
+            ))
+          ) : (
+            <span className="text-[10px] bg-amber-500/10 text-amber-300/90 px-2 py-0.5 rounded border border-amber-500/20 font-medium">
+              Unlinked (Vault only)
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Card Footer Actions */}
+      <div className="px-3.5 py-2.5 bg-neutral-950/60 border-t border-neutral-800/80 flex items-center justify-between text-xs">
+        <div className="flex items-center gap-1">
+          <button
+            onClick={onPreview}
+            className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition"
+            title="Preview in Floating Studio"
+          >
+            <Eye size={12} />
+          </button>
+          {item.url && (
+            <a
+              href={item.url}
+              download={item.name || 'vault-asset'}
+              className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition flex items-center"
+              title="Download file"
+            >
+              <Download size={12} />
+            </a>
+          )}
+          <button
+            onClick={onLinkToTask}
+            className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition flex items-center gap-1 text-[11px]"
+            title="Link this asset to an active task"
+          >
+            <Link size={12} />
+            <span className="hidden sm:inline">Link</span>
+          </button>
+        </div>
+
+        <button
+          onClick={onDelete}
+          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
+          title="Delete permanently from Vault"
+        >
+          <Trash2 size={12} />
+        </button>
+      </div>
+
+    </div>
+  );
+}
+
+// Unified Vault Asset Row (List View)
+function VaultAssetRow({ item, onPreview, onDelete, onLinkToTask, onJumpToTask }) {
+  const isDoc = item.category === 'document';
+  const isAudio = item.category === 'audio';
+  const isImg = item.category === 'image';
+  const isVid = item.category === 'video';
+
+  return (
+    <div className="p-3 bg-black border border-neutral-800 hover:border-neutral-700 rounded-xl flex items-center justify-between gap-3 text-xs transition">
+      
+      {/* Icon & Title */}
+      <div className="flex items-center gap-3 min-w-0 flex-1">
+        <div 
+          onClick={onPreview}
+          className="w-10 h-10 rounded-lg bg-neutral-950 border border-neutral-800 flex items-center justify-center shrink-0 cursor-pointer hover:border-neutral-600 transition overflow-hidden"
+        >
+          {isImg ? (
+            <img src={item.url} alt="" className="w-full h-full object-cover" />
+          ) : isAudio ? (
+            <Volume2 size={16} className="text-neutral-400" />
+          ) : isVid ? (
+            <Video size={16} className="text-neutral-400" />
+          ) : (
+            <FileText size={16} className="text-neutral-400" />
+          )}
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div 
+            onClick={onPreview}
+            className="font-semibold text-white truncate cursor-pointer hover:underline"
+          >
+            {item.name || 'Untitled Asset'}
+          </div>
+          <div className="text-[11px] text-neutral-500 flex items-center gap-2 mt-0.5">
+            <span className="capitalize">{item.category}</span>
+            {item.size && <span>• {item.size}</span>}
+            {item.duration > 0 && <span>• {item.duration}s</span>}
+          </div>
+        </div>
+      </div>
+
+      {/* Linked Task badge */}
+      <div className="hidden md:flex items-center gap-1 shrink-0 max-w-[200px] truncate">
+        {item.linkedTasks && item.linkedTasks.length > 0 ? (
+          item.linkedTasks.map(t => (
+            <button
+              key={t.id}
+              onClick={() => onJumpToTask(t.id)}
+              className="text-[10px] bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white px-2 py-0.5 rounded border border-neutral-800 flex items-center gap-1 transition truncate"
+            >
+              <Link size={9} />
+              <span className="truncate">{t.title}</span>
+            </button>
+          ))
+        ) : (
+          <span className="text-[10px] bg-amber-500/10 text-amber-300/90 px-2 py-0.5 rounded border border-amber-500/20 font-medium">
+            Unlinked
+          </span>
+        )}
+      </div>
+
+      {/* Row Actions */}
+      <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          onClick={onPreview}
+          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition"
+          title="Preview in Studio"
+        >
+          <Eye size={13} />
+        </button>
+        {item.url && (
+          <a
+            href={item.url}
+            download={item.name || 'vault-asset'}
+            className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition"
+            title="Download file"
+          >
+            <Download size={13} />
+          </a>
+        )}
+        <button
+          onClick={onLinkToTask}
+          className="px-2 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition flex items-center gap-1 text-[11px]"
+          title="Link to Task"
+        >
+          <Link size={11} />
+          <span className="hidden sm:inline">Link</span>
+        </button>
+        <button
+          onClick={onDelete}
+          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
+          title="Delete from Vault"
+        >
+          <Trash2 size={13} />
+        </button>
+      </div>
+
+    </div>
+  );
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('feed'); // 'feed' | 'workstation' | 'vault'
   const [tasks, setTasks] = useState([]);
@@ -974,6 +1209,20 @@ export default function App() {
   // Vault Assets state (IndexedDB persistent vault store)
   const [vaultAssets, setVaultAssets] = useState([]);
 
+  // Vault specific filter, search and action states
+  const [vaultSearchQuery, setVaultSearchQuery] = useState('');
+  const [vaultCategoryFilter, setVaultCategoryFilter] = useState('all'); // 'all' | 'documents' | 'audio' | 'images' | 'videos' | 'unlinked'
+  const [vaultSortBy, setVaultSortBy] = useState('newest'); // 'newest' | 'oldest' | 'name'
+  const [vaultViewMode, setVaultViewMode] = useState('grid'); // 'grid' | 'list'
+  const [linkingAsset, setLinkingAsset] = useState(null);
+  const [linkingTaskSearch, setLinkingTaskSearch] = useState('');
+  const [isVaultRecording, setIsVaultRecording] = useState(false);
+  const [vaultRecordSeconds, setVaultRecordSeconds] = useState(0);
+  const vaultMediaRecorderRef = useRef(null);
+  const vaultAudioChunksRef = useRef([]);
+  const vaultTimerRef = useRef(null);
+  const vaultDirectUploadInputRef = useRef(null);
+
   // Hidden file inputs
   const imageInputRef = useRef(null);
   const docInputRef = useRef(null);
@@ -1012,17 +1261,30 @@ export default function App() {
     });
   };
 
+  // Helper to determine which tasks currently reference a given asset
+  const getAssetLinkedTasks = (asset) => {
+    const targetId = asset.id;
+    const targetUrl = asset.url;
+    return tasks.filter(t => {
+      const hasDoc = (t.documents || []).some(d => (targetId && d.id === targetId) || (targetUrl && d.url === targetUrl));
+      const hasImg = (t.images || []).some(im => (targetId && im.id === targetId) || (targetUrl && im.url === targetUrl));
+      const hasAud = (t.audios || []).some(a => (targetId && a.id === targetId) || (targetUrl && a.url === targetUrl)) || (t.audioUrl && t.audioUrl === targetUrl);
+      const hasVid = t.videoLink === targetUrl || (t.videos || []).some(v => (targetId && v.id === targetId) || (targetUrl && v.url === targetUrl));
+      return hasDoc || hasImg || hasAud || hasVid;
+    });
+  };
+
   // Unified Vault asset collections combining persistent vaultAssets with any task references
   const allVaultAudios = useMemo(() => {
     const audioMap = new Map();
     (vaultAssets || []).filter(v => v.type === 'audio' || v.isAudio || v.duration !== undefined || v.name?.includes('Voice Memo')).forEach(a => {
-      audioMap.set(a.url || a.id, a);
+      audioMap.set(a.url || a.id, { ...a, category: 'audio', isAudio: true });
     });
     tasks.forEach(t => {
       const list = (t.audios && t.audios.length > 0) ? t.audios : (t.audioUrl ? [{ id: t.id + '-audio', name: 'Voice Memo', url: t.audioUrl, duration: t.audioDuration }] : []);
       list.forEach(a => {
         if (!audioMap.has(a.url || a.id)) {
-          audioMap.set(a.url || a.id, { ...a, sourceTask: t.title });
+          audioMap.set(a.url || a.id, { ...a, category: 'audio', isAudio: true, sourceTask: t.title, taskId: t.id });
         }
       });
     });
@@ -1032,12 +1294,12 @@ export default function App() {
   const allVaultDocs = useMemo(() => {
     const docMap = new Map();
     (vaultAssets || []).filter(v => v.type === 'document' || (!v.type && !v.duration && !v.name?.match(/\.(png|jpe?g|webp|gif|svg)$/i) && !v.isAudio)).forEach(d => {
-      docMap.set(d.url || d.id, d);
+      docMap.set(d.url || d.id, { ...d, category: 'document' });
     });
     tasks.forEach(t => {
       (t.documents || []).forEach(d => {
         if (!docMap.has(d.url || d.id)) {
-          docMap.set(d.url || d.id, { ...d, sourceTask: t.title });
+          docMap.set(d.url || d.id, { ...d, category: 'document', sourceTask: t.title, taskId: t.id });
         }
       });
     });
@@ -1047,19 +1309,239 @@ export default function App() {
   const allVaultImages = useMemo(() => {
     const imgMap = new Map();
     (vaultAssets || []).filter(v => v.type === 'image' || v.name?.match(/\.(png|jpe?g|webp|gif|svg)$/i) || v.url?.startsWith('data:image/')).forEach(img => {
-      imgMap.set(img.url || img.id, img);
+      imgMap.set(img.url || img.id, { ...img, category: 'image' });
     });
     tasks.forEach(t => {
       (t.images || []).forEach(img => {
         if (!imgMap.has(img.url || img.id)) {
-          imgMap.set(img.url || img.id, { ...img, sourceTask: t.title });
+          imgMap.set(img.url || img.id, { ...img, category: 'image', sourceTask: t.title, taskId: t.id });
         }
       });
     });
     return Array.from(imgMap.values());
   }, [vaultAssets, tasks]);
 
-  const handleDeleteVaultAsset = async (asset, category) => {
+  const allVaultVideos = useMemo(() => {
+    const videoMap = new Map();
+    (vaultAssets || []).filter(v => v.type === 'video' || v.isVideo || v.name?.match(/\.(mp4|webm|mov)$/i)).forEach(v => {
+      videoMap.set(v.url || v.id, { ...v, category: 'video', isVideo: true });
+    });
+    tasks.forEach(t => {
+      if (t.videoLink) {
+        const id = 'video-link-' + t.id;
+        if (!videoMap.has(t.videoLink)) {
+          videoMap.set(t.videoLink, {
+            id,
+            name: t.title ? `Video: ${t.title}` : 'Video Link',
+            url: t.videoLink,
+            isVideo: true,
+            category: 'video',
+            sourceTask: t.title,
+            taskId: t.id
+          });
+        }
+      }
+      (t.videos || []).forEach(v => {
+        if (!videoMap.has(v.url || v.id)) {
+          videoMap.set(v.url || v.id, { ...v, category: 'video', isVideo: true, sourceTask: t.title, taskId: t.id });
+        }
+      });
+    });
+    return Array.from(videoMap.values());
+  }, [vaultAssets, tasks]);
+
+  // Unified list of all assets across all 4 categories with linked task metadata
+  const allVaultUnified = useMemo(() => {
+    const all = [
+      ...allVaultDocs,
+      ...allVaultAudios,
+      ...allVaultImages,
+      ...allVaultVideos
+    ];
+    return all.map(item => {
+      const linked = getAssetLinkedTasks(item);
+      return {
+        ...item,
+        linkedTasks: linked,
+        isUnlinked: linked.length === 0
+      };
+    });
+  }, [allVaultDocs, allVaultAudios, allVaultImages, allVaultVideos, tasks]);
+
+  // Filtered & Sorted Vault Items based on user selections
+  const filteredAndSortedVaultItems = useMemo(() => {
+    let result = [...allVaultUnified];
+
+    if (vaultCategoryFilter === 'documents') {
+      result = result.filter(item => item.category === 'document');
+    } else if (vaultCategoryFilter === 'audio') {
+      result = result.filter(item => item.category === 'audio');
+    } else if (vaultCategoryFilter === 'images') {
+      result = result.filter(item => item.category === 'image');
+    } else if (vaultCategoryFilter === 'videos') {
+      result = result.filter(item => item.category === 'video');
+    } else if (vaultCategoryFilter === 'unlinked') {
+      result = result.filter(item => item.isUnlinked);
+    }
+
+    if (vaultSearchQuery.trim()) {
+      const q = vaultSearchQuery.toLowerCase();
+      result = result.filter(item => 
+        (item.name || '').toLowerCase().includes(q) ||
+        (item.sourceTask || '').toLowerCase().includes(q) ||
+        item.linkedTasks?.some(t => t.title.toLowerCase().includes(q))
+      );
+    }
+
+    result.sort((a, b) => {
+      if (vaultSortBy === 'name') {
+        return (a.name || '').localeCompare(b.name || '');
+      } else if (vaultSortBy === 'oldest') {
+        return (a.createdAt || a.registeredAt || 0) - (b.createdAt || b.registeredAt || 0);
+      }
+      return (b.createdAt || b.registeredAt || 0) - (a.createdAt || a.registeredAt || 0);
+    });
+
+    return result;
+  }, [allVaultUnified, vaultCategoryFilter, vaultSearchQuery, vaultSortBy]);
+
+  const unlinkedVaultCount = useMemo(() => {
+    return allVaultUnified.filter(item => item.isUnlinked).length;
+  }, [allVaultUnified]);
+
+  // Link any Vault asset to an active task
+  const handleLinkAssetToTask = (asset, targetTaskId) => {
+    const targetTask = tasks.find(t => t.id === targetTaskId);
+    if (!targetTask) return;
+
+    let updated = { ...targetTask, lastInteractedAt: Date.now() };
+    const cat = asset.category || (asset.isAudio ? 'audio' : asset.type?.includes('image') ? 'image' : asset.type?.includes('video') ? 'video' : 'document');
+
+    if (cat === 'audio' || asset.isAudio || asset.duration !== undefined) {
+      const curAudios = (targetTask.audios && targetTask.audios.length > 0)
+        ? targetTask.audios
+        : (targetTask.audioUrl ? [{ id: 'audio-legacy-' + targetTask.id, name: 'Voice Memo', url: targetTask.audioUrl, duration: targetTask.audioDuration || 1, createdAt: Date.now() }] : []);
+      const newAudios = [
+        ...curAudios,
+        {
+          id: asset.id || ('audio-vault-' + Date.now()),
+          name: asset.name || `Voice Memo`,
+          url: asset.url,
+          duration: asset.duration || 1,
+          createdAt: Date.now()
+        }
+      ];
+      updated.audios = newAudios;
+      updated.audioUrl = newAudios[0]?.url || null;
+      updated.audioDuration = newAudios[0]?.duration || 0;
+    } else if (cat === 'image') {
+      const curImages = targetTask.images || [];
+      updated.images = [...curImages, { id: asset.id || ('img-' + Date.now()), name: asset.name, url: asset.url, size: asset.size }];
+    } else if (cat === 'video') {
+      if (!targetTask.videoLink) {
+        updated.videoLink = asset.url;
+      }
+      const curVideos = targetTask.videos || [];
+      updated.videos = [...curVideos, { id: asset.id || ('vid-' + Date.now()), name: asset.name, url: asset.url }];
+    } else {
+      // Document
+      const curDocs = targetTask.documents || [];
+      updated.documents = [...curDocs, { id: asset.id || ('doc-' + Date.now()), name: asset.name, url: asset.url, size: asset.size, type: asset.type }];
+    }
+
+    persistTask(updated);
+    setTasks(prev => prev.map(t => t.id === targetTaskId ? updated : t));
+    setLinkingAsset(null);
+  };
+
+  // Jump from Vault item directly to Workstation with task selected
+  const handleJumpToTask = (taskId) => {
+    setSelectedTaskId(taskId);
+    setActiveTab('workstation');
+  };
+
+  // Direct file upload to Vault
+  const handleDirectVaultUpload = async (fileList) => {
+    if (!fileList || fileList.length === 0) return;
+    const parsedFiles = await readFilesAsDataURLs(fileList);
+    for (const file of parsedFiles) {
+      await registerAssetToVault(file, 'Vault Direct');
+    }
+  };
+
+  // Direct audio memo recording into Vault
+  const startVaultAudioRecord = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mediaRecorder = new MediaRecorder(stream);
+      vaultMediaRecorderRef.current = mediaRecorder;
+      vaultAudioChunksRef.current = [];
+
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data.size > 0) vaultAudioChunksRef.current.push(e.data);
+      };
+
+      mediaRecorder.onstop = () => {
+        const audioBlob = new Blob(vaultAudioChunksRef.current, { type: 'audio/webm' });
+        const reader = new FileReader();
+        reader.onloadend = async () => {
+          const base64Url = reader.result;
+          const newVaultAudio = {
+            id: 'vault-audio-' + Date.now(),
+            name: `Vault Memo ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+            url: base64Url,
+            duration: vaultRecordSeconds || 1,
+            type: 'audio',
+            isAudio: true,
+            createdAt: Date.now()
+          };
+          await registerAssetToVault(newVaultAudio, 'Vault Direct');
+        };
+        reader.readAsDataURL(audioBlob);
+        stream.getTracks().forEach(track => track.stop());
+      };
+
+      mediaRecorder.start();
+      setIsVaultRecording(true);
+      setVaultRecordSeconds(0);
+      vaultTimerRef.current = setInterval(() => {
+        setVaultRecordSeconds(sec => sec + 1);
+      }, 1000);
+    } catch (err) {
+      console.error("Microphone access error in Vault:", err);
+      alert("Microphone permission denied or not available.");
+    }
+  };
+
+  const stopVaultAudioRecord = () => {
+    if (vaultMediaRecorderRef.current && isVaultRecording) {
+      vaultMediaRecorderRef.current.stop();
+      setIsVaultRecording(false);
+      clearInterval(vaultTimerRef.current);
+    }
+  };
+
+  // Purge all unlinked assets from Vault
+  const handlePurgeUnlinkedAssets = async () => {
+    const unlinked = allVaultUnified.filter(i => i.isUnlinked);
+    if (unlinked.length === 0) {
+      alert("No unlinked assets found in the Vault.");
+      return;
+    }
+    if (!confirm(`Permanently remove all ${unlinked.length} unlinked asset(s) from the Vault to reclaim storage?`)) return;
+
+    for (const item of unlinked) {
+      if (item.id) {
+        await deleteVaultAssetFromDB(item.id);
+      }
+    }
+    const unlinkedIds = new Set(unlinked.map(u => u.id).filter(Boolean));
+    const unlinkedUrls = new Set(unlinked.map(u => u.url).filter(Boolean));
+    setVaultAssets(prev => prev.filter(v => !unlinkedIds.has(v.id) && !unlinkedUrls.has(v.url)));
+  };
+
+  // Permanent Delete asset from Vault & any task referencing it
+  const handleDeleteVaultAsset = async (asset, category = 'any') => {
     if (!confirm(`Permanently delete "${asset.name || 'this item'}" from Vault and all tasks?`)) return;
     const targetId = asset.id;
     const targetUrl = asset.url;
@@ -1073,27 +1555,34 @@ export default function App() {
     setTasks(prev => prev.map(t => {
       let changed = false;
       let updatedTask = { ...t };
-      if (category === 'audio') {
-        const filtered = (t.audios || []).filter(a => (targetId ? a.id !== targetId : a.url !== targetUrl));
-        if (filtered.length !== (t.audios || []).length || t.audioUrl === targetUrl) {
-          changed = true;
-          updatedTask.audios = filtered;
-          updatedTask.audioUrl = filtered[0]?.url || null;
-          updatedTask.audioDuration = filtered[0]?.duration || 0;
-        }
-      } else if (category === 'doc') {
-        const filtered = (t.documents || []).filter(d => (targetId ? d.id !== targetId : (d.url !== targetUrl && d.name !== asset.name)));
-        if (filtered.length !== (t.documents || []).length) {
-          changed = true;
-          updatedTask.documents = filtered;
-        }
-      } else if (category === 'image') {
-        const filtered = (t.images || []).filter(im => (targetId ? im.id !== targetId : im.url !== targetUrl));
-        if (filtered.length !== (t.images || []).length) {
-          changed = true;
-          updatedTask.images = filtered;
-        }
+      
+      const filteredAudios = (t.audios || []).filter(a => (targetId ? a.id !== targetId : a.url !== targetUrl));
+      if (filteredAudios.length !== (t.audios || []).length || t.audioUrl === targetUrl) {
+        changed = true;
+        updatedTask.audios = filteredAudios;
+        updatedTask.audioUrl = filteredAudios[0]?.url || null;
+        updatedTask.audioDuration = filteredAudios[0]?.duration || 0;
       }
+      
+      const filteredDocs = (t.documents || []).filter(d => (targetId ? d.id !== targetId : (d.url !== targetUrl && d.name !== asset.name)));
+      if (filteredDocs.length !== (t.documents || []).length) {
+        changed = true;
+        updatedTask.documents = filteredDocs;
+      }
+      
+      const filteredImgs = (t.images || []).filter(im => (targetId ? im.id !== targetId : im.url !== targetUrl));
+      if (filteredImgs.length !== (t.images || []).length) {
+        changed = true;
+        updatedTask.images = filteredImgs;
+      }
+
+      const filteredVideos = (t.videos || []).filter(v => (targetId ? v.id !== targetId : v.url !== targetUrl));
+      if (filteredVideos.length !== (t.videos || []).length || t.videoLink === targetUrl) {
+        changed = true;
+        updatedTask.videos = filteredVideos;
+        if (t.videoLink === targetUrl) updatedTask.videoLink = '';
+      }
+
       if (changed) persistTask(updatedTask);
       return updatedTask;
     }));
@@ -3169,140 +3658,326 @@ export default function App() {
 
         {/* ═══════════ TAB 3: VAULT VIEW ═══════════ */}
         {activeTab === 'vault' && (
-          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-6 min-h-[600px] flex flex-col gap-6">
-            <div className="flex items-center justify-between border-b border-neutral-800 pb-4">
+          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-6 min-h-[700px] flex flex-col gap-6">
+            
+            {/* Vault Header */}
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-neutral-800 pb-5">
               <div>
-                <h2 className="text-2xl font-bold text-white">Vault</h2>
-                <p className="text-sm text-neutral-400 mt-1">Unified asset gallery of all recordings, documents, and images</p>
+                <div className="flex items-center gap-3">
+                  <h2 className="text-2xl font-bold text-white tracking-tight">Vault</h2>
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-white/10 text-white border border-neutral-700">
+                    {allVaultUnified.length} Assets
+                  </span>
+                  {unlinkedVaultCount > 0 && (
+                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                      {unlinkedVaultCount} Unlinked
+                    </span>
+                  )}
+                </div>
+                <p className="text-sm text-neutral-400 mt-1">
+                  Unified multimodal asset gallery • Documents, Audio, Visuals & Video
+                </p>
               </div>
-              <button 
-                onClick={() => setActiveTab('feed')}
-                className="px-4 py-2 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 rounded-xl text-sm font-semibold transition"
+
+              {/* Header Actions */}
+              <div className="flex items-center gap-2.5 flex-wrap">
+                {/* Direct Upload to Vault */}
+                <input 
+                  ref={vaultDirectUploadInputRef}
+                  type="file" 
+                  multiple 
+                  className="hidden" 
+                  onChange={(e) => {
+                    handleDirectVaultUpload(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  onClick={() => vaultDirectUploadInputRef.current?.click()}
+                  className="px-3.5 py-2 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 hover:border-neutral-500 rounded-xl text-xs font-semibold text-white transition flex items-center gap-2 shadow-sm"
+                  title="Upload documents, images, or files directly into Vault"
+                >
+                  <Upload size={14} />
+                  <span>+ Upload to Vault</span>
+                </button>
+
+                {/* Direct Audio Recording to Vault */}
+                {isVaultRecording ? (
+                  <button
+                    onClick={stopVaultAudioRecord}
+                    className="px-3.5 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold transition flex items-center gap-2 animate-pulse shadow-lg shadow-red-950"
+                  >
+                    <Square size={13} className="fill-white" />
+                    <span>Stop ({vaultRecordSeconds}s)</span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={startVaultAudioRecord}
+                    className="px-3.5 py-2 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 hover:border-neutral-500 rounded-xl text-xs font-semibold text-white transition flex items-center gap-2 shadow-sm"
+                    title="Record a voice memo directly into Vault"
+                  >
+                    <Mic size={14} />
+                    <span>Record Memo</span>
+                  </button>
+                )}
+
+                {/* Purge Unlinked if any */}
+                {unlinkedVaultCount > 0 && (
+                  <button
+                    onClick={handlePurgeUnlinkedAssets}
+                    className="px-3 py-2 bg-neutral-900 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 border border-neutral-800 hover:border-red-500/40 rounded-xl text-xs font-medium transition flex items-center gap-1.5"
+                    title="Permanently remove all unlinked assets from Vault"
+                  >
+                    <Trash2 size={13} />
+                    <span className="hidden sm:inline">Purge Unlinked</span>
+                  </button>
+                )}
+
+                <button 
+                  onClick={() => setActiveTab('feed')}
+                  className="px-4 py-2 bg-white text-black hover:bg-neutral-200 rounded-xl text-xs font-bold transition shadow"
+                >
+                  Back to Feed
+                </button>
+              </div>
+            </div>
+
+            {/* Vault Stats Bar */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              <div 
+                onClick={() => setVaultCategoryFilter('all')}
+                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
+                  vaultCategoryFilter === 'all' 
+                    ? 'bg-neutral-900 border-white text-white' 
+                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
+                }`}
               >
-                Back to Feed
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {/* Voice Memos */}
-              <div className="bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-3">
-                <h3 className="font-bold text-white text-base">Voice Memos ({allVaultAudios.length})</h3>
-                <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                  {allVaultAudios.map((a, i) => (
-                    <div key={a.id || i} className="p-3 bg-neutral-950 border border-neutral-800 rounded-lg flex flex-col gap-2">
-                      <div className="flex items-center justify-between text-xs">
-                        <div className="min-w-0 pr-2">
-                          <div className="font-bold text-white truncate">{a.name || 'Voice Memo'}</div>
-                          <div className="text-[10px] text-neutral-500 truncate">{a.sourceTask ? `from ${a.sourceTask}` : 'Vault memo'}</div>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            onClick={() => setStudioItem({ ...a, isAudio: true, name: a.name || 'Voice Memo' })}
-                            className="p-1 rounded text-neutral-400 hover:text-white hover:bg-neutral-900 transition"
-                            title="Open in Floating Studio"
-                          >
-                            <ExternalLink size={12} />
-                          </button>
-                          <button
-                            onClick={() => handleDeleteVaultAsset(a, 'audio')}
-                            className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
-                            title="Delete permanently from Vault"
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      </div>
-                      <audio controls src={a.url} className="w-full h-8" />
-                    </div>
-                  ))}
-                  {allVaultAudios.length === 0 && (
-                    <div className="text-neutral-500 text-xs py-4 text-center">No voice memos recorded</div>
-                  )}
+                <div>
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">All Assets</div>
+                  <div className="text-xl font-bold text-white mt-0.5">{allVaultUnified.length}</div>
                 </div>
+                <HardDrive size={20} className="text-neutral-500" />
               </div>
 
-              {/* Documents */}
-              <div className="bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-3">
-                <h3 className="font-bold text-white text-base">Documents ({allVaultDocs.length})</h3>
-                <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                  {allVaultDocs.map((d, i) => (
-                    <div key={d.id || i} className="p-3 bg-neutral-950 border border-neutral-800 hover:border-neutral-700 rounded-lg flex items-center justify-between transition group">
-                      <div 
-                        onClick={() => setStudioItem(d)}
-                        className="min-w-0 pr-2 cursor-pointer flex-1"
-                        title="Click to view in Studio"
-                      >
-                        <div className="flex items-center gap-1.5 text-xs font-bold text-white group-hover:underline truncate">
-                          <Paperclip size={13} className="text-neutral-400 shrink-0" />
-                          <span className="truncate">{d.name}</span>
-                        </div>
-                        <div className="text-[11px] text-neutral-500 truncate pl-4.5">
-                          {d.sourceTask || d.taskTitle ? `from ${d.sourceTask || d.taskTitle}` : 'Vault document'} {d.size ? `• ${d.size}` : ''}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button 
-                          onClick={() => setStudioItem(d)}
-                          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition"
-                          title="Open in Floating Studio"
-                        >
-                          <Eye size={12} />
-                        </button>
-                        <button 
-                          onClick={() => handleDeleteVaultAsset(d, 'doc')}
-                          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
-                          title="Delete permanently from Vault"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                  {allVaultDocs.length === 0 && (
-                    <div className="text-neutral-500 text-xs py-4 text-center">No documents in vault</div>
-                  )}
+              <div 
+                onClick={() => setVaultCategoryFilter('documents')}
+                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
+                  vaultCategoryFilter === 'documents' 
+                    ? 'bg-neutral-900 border-white text-white' 
+                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
+                }`}
+              >
+                <div>
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Docs & PDFs</div>
+                  <div className="text-xl font-bold text-white mt-0.5">{allVaultDocs.length}</div>
                 </div>
+                <FileText size={20} className="text-neutral-500" />
               </div>
 
-              {/* Images */}
-              <div className="bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-3">
-                <h3 className="font-bold text-white text-base">Images ({allVaultImages.length})</h3>
-                <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                  <div className="grid grid-cols-2 gap-2.5">
-                    {allVaultImages.map((img, i) => (
-                      <div key={img.id || i} className="p-2 bg-neutral-950 border border-neutral-800 rounded-lg flex flex-col gap-1.5 group">
-                        <div 
-                          className="relative rounded overflow-hidden border border-neutral-800 h-24 cursor-pointer" 
-                          onClick={() => setStudioItem({ ...img, type: 'image' })}
-                          title="Click to view in Studio"
-                        >
-                          <img src={img.url} alt={img.name} className="h-full w-full object-cover group-hover:scale-105 transition duration-200" />
-                          <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex items-center justify-center text-[11px] font-semibold text-white transition">
-                            View Studio
-                          </div>
-                        </div>
-                        <div className="flex items-center justify-between text-xs pt-0.5">
-                          <div className="min-w-0 pr-1">
-                            <div className="font-bold text-white truncate text-[11px]">{img.name || 'Image'}</div>
-                            <div className="text-[10px] text-neutral-500 truncate">{img.sourceTask || img.taskTitle ? `from ${img.sourceTask || img.taskTitle}` : 'Vault'}</div>
-                          </div>
-                          <button 
-                            onClick={() => handleDeleteVaultAsset(img, 'image')}
-                            className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition shrink-0"
-                            title="Delete permanently from Vault"
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                  {allVaultImages.length === 0 && (
-                    <div className="text-neutral-500 text-xs py-4 text-center">No images uploaded</div>
-                  )}
+              <div 
+                onClick={() => setVaultCategoryFilter('audio')}
+                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
+                  vaultCategoryFilter === 'audio' 
+                    ? 'bg-neutral-900 border-white text-white' 
+                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
+                }`}
+              >
+                <div>
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Voice Memos</div>
+                  <div className="text-xl font-bold text-white mt-0.5">{allVaultAudios.length}</div>
                 </div>
+                <Volume2 size={20} className="text-neutral-500" />
+              </div>
+
+              <div 
+                onClick={() => setVaultCategoryFilter('images')}
+                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
+                  vaultCategoryFilter === 'images' 
+                    ? 'bg-neutral-900 border-white text-white' 
+                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
+                }`}
+              >
+                <div>
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Images</div>
+                  <div className="text-xl font-bold text-white mt-0.5">{allVaultImages.length}</div>
+                </div>
+                <ImageIcon size={20} className="text-neutral-500" />
+              </div>
+
+              <div 
+                onClick={() => setVaultCategoryFilter('videos')}
+                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
+                  vaultCategoryFilter === 'videos' 
+                    ? 'bg-neutral-900 border-white text-white' 
+                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
+                }`}
+              >
+                <div>
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Videos</div>
+                  <div className="text-xl font-bold text-white mt-0.5">{allVaultVideos.length}</div>
+                </div>
+                <Video size={20} className="text-neutral-500" />
               </div>
             </div>
+
+            {/* Vault Filter & Search Toolbar */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-black border border-neutral-800 p-3 rounded-xl">
+              
+              {/* Search Box */}
+              <div className="relative flex-1 min-w-[200px]">
+                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
+                <input 
+                  type="text"
+                  value={vaultSearchQuery}
+                  onChange={(e) => setVaultSearchQuery(e.target.value)}
+                  placeholder="Search assets by file name, task, or type..."
+                  className="w-full bg-neutral-950 border border-neutral-800 rounded-lg pl-9 pr-8 py-2 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-white transition"
+                />
+                {vaultSearchQuery && (
+                  <button 
+                    onClick={() => setVaultSearchQuery('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-white"
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+
+              {/* Filter Pills */}
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 text-xs">
+                <button
+                  onClick={() => setVaultCategoryFilter('all')}
+                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
+                    vaultCategoryFilter === 'all' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  All ({allVaultUnified.length})
+                </button>
+                <button
+                  onClick={() => setVaultCategoryFilter('documents')}
+                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
+                    vaultCategoryFilter === 'documents' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Docs ({allVaultDocs.length})
+                </button>
+                <button
+                  onClick={() => setVaultCategoryFilter('audio')}
+                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
+                    vaultCategoryFilter === 'audio' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Audio ({allVaultAudios.length})
+                </button>
+                <button
+                  onClick={() => setVaultCategoryFilter('images')}
+                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
+                    vaultCategoryFilter === 'images' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Images ({allVaultImages.length})
+                </button>
+                <button
+                  onClick={() => setVaultCategoryFilter('videos')}
+                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
+                    vaultCategoryFilter === 'videos' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Videos ({allVaultVideos.length})
+                </button>
+                <button
+                  onClick={() => setVaultCategoryFilter('unlinked')}
+                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
+                    vaultCategoryFilter === 'unlinked' ? 'bg-amber-400 text-black font-bold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Unlinked ({unlinkedVaultCount})
+                </button>
+              </div>
+
+              {/* Sort & View Mode */}
+              <div className="flex items-center gap-2 shrink-0">
+                <select
+                  value={vaultSortBy}
+                  onChange={(e) => setVaultSortBy(e.target.value)}
+                  className="bg-neutral-950 border border-neutral-800 rounded-lg px-2.5 py-1.5 text-xs text-neutral-300 focus:outline-none focus:border-white cursor-pointer"
+                >
+                  <option value="newest">Newest First</option>
+                  <option value="oldest">Oldest First</option>
+                  <option value="name">Name (A–Z)</option>
+                </select>
+
+                <div className="flex items-center bg-neutral-950 border border-neutral-800 rounded-lg p-0.5">
+                  <button
+                    onClick={() => setVaultViewMode('grid')}
+                    className={`p-1.5 rounded transition ${vaultViewMode === 'grid' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'}`}
+                    title="Grid View"
+                  >
+                    <LayoutGrid size={13} />
+                  </button>
+                  <button
+                    onClick={() => setVaultViewMode('list')}
+                    className={`p-1.5 rounded transition ${vaultViewMode === 'list' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'}`}
+                    title="List View"
+                  >
+                    <List size={13} />
+                  </button>
+                </div>
+              </div>
+
+            </div>
+
+            {/* Asset Items Display */}
+            {filteredAndSortedVaultItems.length > 0 ? (
+              vaultViewMode === 'grid' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                  {filteredAndSortedVaultItems.map((item, idx) => (
+                    <VaultAssetCard 
+                      key={item.id || item.url || idx}
+                      item={item}
+                      onPreview={() => setStudioItem(item)}
+                      onDelete={() => handleDeleteVaultAsset(item, item.category)}
+                      onLinkToTask={() => setLinkingAsset(item)}
+                      onJumpToTask={handleJumpToTask}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {filteredAndSortedVaultItems.map((item, idx) => (
+                    <VaultAssetRow 
+                      key={item.id || item.url || idx}
+                      item={item}
+                      onPreview={() => setStudioItem(item)}
+                      onDelete={() => handleDeleteVaultAsset(item, item.category)}
+                      onLinkToTask={() => setLinkingAsset(item)}
+                      onJumpToTask={handleJumpToTask}
+                    />
+                  ))}
+                </div>
+              )
+            ) : (
+              <div className="bg-black border border-dashed border-neutral-800 rounded-2xl p-16 flex flex-col items-center justify-center text-center gap-3">
+                <HardDrive size={36} className="text-neutral-600" />
+                <h4 className="font-semibold text-white text-base">No assets found</h4>
+                <p className="text-xs text-neutral-400 max-w-sm">
+                  {vaultSearchQuery 
+                    ? `No assets match your search "${vaultSearchQuery}". Try clearing the search query.`
+                    : vaultCategoryFilter === 'unlinked'
+                    ? "All vault assets are currently linked to active tasks!"
+                    : "Your vault is empty. Upload files or record memos to get started."}
+                </p>
+                {vaultSearchQuery && (
+                  <button 
+                    onClick={() => setVaultSearchQuery('')}
+                    className="px-3 py-1.5 bg-neutral-900 border border-neutral-800 rounded-lg text-xs text-white hover:bg-neutral-800 transition"
+                  >
+                    Clear Search
+                  </button>
+                )}
+              </div>
+            )}
+
           </div>
         )}
 
@@ -3488,6 +4163,89 @@ export default function App() {
                 </div>
               </div>
 
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ────────────────── LINK VAULT ASSET TO TASK MODAL ────────────────── */}
+      {linkingAsset && (
+        <div 
+          className="fixed inset-0 bg-black/85 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+          onClick={() => setLinkingAsset(null)}
+        >
+          <div 
+            className="bg-neutral-950 border border-neutral-800 rounded-2xl w-full max-w-lg max-h-[85vh] flex flex-col overflow-hidden shadow-2xl p-5 gap-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
+              <div>
+                <h3 className="font-bold text-base text-white">Link Asset to Task</h3>
+                <p className="text-xs text-neutral-400 mt-0.5 truncate max-w-sm">
+                  Attach <strong className="text-white">"{linkingAsset.name || 'this asset'}"</strong> to an existing task
+                </p>
+              </div>
+              <button 
+                onClick={() => setLinkingAsset(null)}
+                className="p-1.5 text-neutral-400 hover:text-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Task Search */}
+            <div className="relative">
+              <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
+              <input 
+                type="text"
+                value={linkingTaskSearch}
+                onChange={(e) => setLinkingTaskSearch(e.target.value)}
+                placeholder="Search tasks..."
+                className="w-full bg-black border border-neutral-800 rounded-xl pl-8 pr-3 py-2 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-white"
+              />
+            </div>
+
+            {/* Tasks list */}
+            <div className="flex-1 overflow-y-auto space-y-2 max-h-[380px] pr-1">
+              {tasks
+                .filter(t => !linkingTaskSearch.trim() || t.title.toLowerCase().includes(linkingTaskSearch.toLowerCase()))
+                .map(t => {
+                  const isAlreadyLinked = (linkingAsset.linkedTasks || []).some(lt => lt.id === t.id);
+                  return (
+                    <div
+                      key={t.id}
+                      className="p-3 bg-black border border-neutral-800 hover:border-neutral-700 rounded-xl flex items-center justify-between text-xs transition"
+                    >
+                      <div className="min-w-0 pr-2">
+                        <div className="font-semibold text-white truncate">{t.title}</div>
+                        <div className="text-[10px] text-neutral-500 flex items-center gap-1.5 mt-0.5">
+                          <span>{t.subtasks?.length || 0} subtasks</span>
+                          <span>•</span>
+                          <span>{t.documents?.length || 0} docs</span>
+                          <span>•</span>
+                          <span>{t.images?.length || 0} images</span>
+                        </div>
+                      </div>
+
+                      <button
+                        onClick={() => handleLinkAssetToTask(linkingAsset, t.id)}
+                        disabled={isAlreadyLinked}
+                        className={`px-3 py-1.5 rounded-lg font-semibold text-xs transition shrink-0 ${
+                          isAlreadyLinked 
+                            ? 'bg-neutral-900 text-neutral-500 cursor-not-allowed'
+                            : 'bg-white text-black hover:bg-neutral-200'
+                        }`}
+                      >
+                        {isAlreadyLinked ? 'Already Linked' : '+ Link to Task'}
+                      </button>
+                    </div>
+                  );
+                })}
+
+              {tasks.length === 0 && (
+                <p className="text-center text-xs text-neutral-500 py-6">No tasks available</p>
+              )}
             </div>
           </div>
         </div>
