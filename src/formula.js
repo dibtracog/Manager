@@ -19,23 +19,17 @@ export function calculateRelevanceScore(task) {
   }
 
   // 3. Information Weight (W) - Richness signals importance
-  if (task.audioUrl) score += 8.0;
+  if (task.audioUrl || (task.audios && task.audios.length > 0)) score += 8.0;
   if (task.documents && task.documents.length > 0) score += 6.0;
   if (task.images && task.images.length > 0) score += 5.0;
   if (task.videoLink) score += 5.0;
   
-  // Calculate subtasks from either phases or flat subtasks
-  let totalSubtasks = (task.subtasks || []).length;
-  let completedSubtasks = (task.subtasks || []).filter(s => s.done).length;
-
-  if (task.phases && task.phases.length > 0) {
-    task.phases.forEach(p => {
-      if (p.subtasks) {
-        totalSubtasks += p.subtasks.length;
-        completedSubtasks += p.subtasks.filter(s => s.done).length;
-      }
-    });
-  }
+  // Calculate subtasks from either phases or flat subtasks (single source of truth)
+  const allSubtasks = (task.phases && task.phases.length > 0)
+    ? task.phases.flatMap(p => p.subtasks || [])
+    : (task.subtasks || []);
+  const totalSubtasks = allSubtasks.length;
+  const completedSubtasks = allSubtasks.filter(s => s.done).length;
 
   score += totalSubtasks * 1.5;
 

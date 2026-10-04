@@ -21,10 +21,892 @@ import {
   Eye,
   PanelRightClose,
   PanelRightOpen,
-  Maximize2
+  Maximize2,
+  Minimize2,
+  Move,
+  GripVertical,
+  ExternalLink,
+  Link2Off,
+  Pencil,
+  Bold,
+  Italic,
+  Heading1,
+  Heading2,
+  List,
+  ListOrdered,
+  CheckSquare,
+  Quote,
+  Code,
+  FileText,
+  Volume2,
+  Minus
 } from 'lucide-react';
-import { getAllTasksFromDB, saveTaskToDB, deleteTaskFromDB, clearAllTasksInDB } from './db.js';
+import { 
+  getAllTasksFromDB, 
+  saveTaskToDB, 
+  deleteTaskFromDB, 
+  clearAllTasksInDB,
+  getAllVaultAssetsFromDB,
+  saveVaultAssetToDB,
+  deleteVaultAssetFromDB
+} from './db.js';
 import { calculateRelevanceScore, calculateTopFocusCount } from './formula.js';
+
+// Asynchronously read multiple desktop files as base64 DataURLs (supports Ctrl+LMB multi-select)
+const readFilesAsDataURLs = async (fileList) => {
+  const files = Array.from(fileList || []);
+  return Promise.all(
+    files.map(file => {
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          resolve({
+            id: 'asset-' + Date.now().toString() + '-' + Math.random().toString(36).substring(2, 9),
+            name: file.name,
+            size: (file.size / 1024).toFixed(1) + ' KB',
+            type: file.type || (file.name.endsWith('.pdf') ? 'application/pdf' : file.name.endsWith('.svg') ? 'image/svg+xml' : 'text/plain'),
+            url: ev.target.result,
+            createdAt: Date.now()
+          });
+        };
+        reader.readAsDataURL(file);
+      });
+    })
+  );
+};
+
+// Convert Base64 DataURL to memory-safe Blob Object URL (fixes large PDF Chrome 2MB URL length limit)
+export function dataUrlToBlobUrl(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string') return dataUrl;
+  if (!dataUrl.startsWith('data:')) return dataUrl;
+  try {
+    const parts = dataUrl.split(',');
+    const mimeMatch = parts[0].match(/:(.*?);/);
+    const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+    const bstr = atob(parts[1]);
+    let n = bstr.length;
+    const u8arr = new Uint8Array(n);
+    while (n--) {
+      u8arr[n] = bstr.charCodeAt(n);
+    }
+    const blob = new Blob([u8arr], { type: mime });
+    return URL.createObjectURL(blob);
+  } catch (err) {
+    console.error('Failed to convert dataURL to blobURL', err);
+    return dataUrl;
+  }
+}
+
+// Inline Markdown formatter for text elements
+function formatInlineMarkdown(text) {
+  if (!text) return text;
+  const parts = [];
+  let remaining = text;
+  let key = 0;
+
+  while (remaining) {
+    const codeMatch = remaining.match(/^`([^`]+)`/);
+    if (codeMatch) {
+      parts.push(<code key={key++} className="bg-neutral-900 text-neutral-200 px-1.5 py-0.5 rounded font-mono text-xs border border-neutral-800">{codeMatch[1]}</code>);
+      remaining = remaining.substring(codeMatch[0].length);
+      continue;
+    }
+    const boldMatch = remaining.match(/^\*\*([^*]+)\*\*/);
+    if (boldMatch) {
+      parts.push(<strong key={key++} className="text-white font-bold">{boldMatch[1]}</strong>);
+      remaining = remaining.substring(boldMatch[0].length);
+      continue;
+    }
+    const italicMatch = remaining.match(/^\*([^*]+)\*/);
+    if (italicMatch) {
+      parts.push(<em key={key++} className="text-neutral-300 italic">{italicMatch[1]}</em>);
+      remaining = remaining.substring(italicMatch[0].length);
+      continue;
+    }
+    const strikeMatch = remaining.match(/^~~([^~]+)~~/);
+    if (strikeMatch) {
+      parts.push(<del key={key++} className="line-through text-neutral-500">{strikeMatch[1]}</del>);
+      remaining = remaining.substring(strikeMatch[0].length);
+      continue;
+    }
+
+    const nextSpecial = remaining.search(/[`*_~]/);
+    if (nextSpecial === -1) {
+      parts.push(remaining);
+      break;
+    } else if (nextSpecial === 0) {
+      parts.push(remaining[0]);
+      remaining = remaining.substring(1);
+    } else {
+      parts.push(remaining.substring(0, nextSpecial));
+      remaining = remaining.substring(nextSpecial);
+    }
+  }
+  return parts;
+}
+
+// Obsidian-Grade Live Preview Scratchpad (Updates in real time; active line shows raw markdown; inactive lines show styled preview; NO horizontal rules under headings)
+function ObsidianLiveEditor({ value, onChange }) {
+  const [activeLineIndex, setActiveLineIndex] = useState(null);
+  const [isFullSourceMode, setIsFullSourceMode] = useState(false);
+  const lineInputRefs = useRef({});
+  const rawTextareaRef = useRef(null);
+
+  const lines = useMemo(() => {
+    const val = value || '';
+    const splitLines = val.split('\n');
+    return splitLines.length > 0 ? splitLines : [''];
+  }, [value]);
+
+  const words = (value || '').trim() ? (value || '').trim().split(/\s+/).length : 0;
+  const chars = (value || '').length;
+
+  // Auto-focus input when activeLineIndex changes
+  useEffect(() => {
+    if (activeLineIndex !== null && lineInputRefs.current[activeLineIndex]) {
+      const el = lineInputRefs.current[activeLineIndex];
+      el.focus();
+    }
+  }, [activeLineIndex]);
+
+  const updateLine = (index, newText) => {
+    const newLines = [...lines];
+    newLines[index] = newText;
+    onChange(newLines.join('\n'));
+  };
+
+  const toggleCheckbox = (index) => {
+    const line = lines[index];
+    if (!line) return;
+    let updatedLine = line;
+    if (/^\s*-\s*\[ \]/.test(line)) {
+      updatedLine = line.replace(/(\s*-\s*\[) \]/, '$1x]');
+    } else if (/^\s*-\s*\[[xX]\]/.test(line)) {
+      updatedLine = line.replace(/(\s*-\s*\[)[xX]\]/, '$1 ]');
+    }
+    updateLine(index, updatedLine);
+  };
+
+  const handleLineKeyDown = (e, index) => {
+    const input = e.target;
+    const val = input.value;
+    const start = input.selectionStart;
+
+    // Smart Enter list & checklist continuation
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const currentLine = val;
+      const leftPart = currentLine.substring(0, start);
+      const rightPart = currentLine.substring(start);
+
+      let nextPrefix = '';
+      const checkMatch = leftPart.match(/^(\s*)-\s*\[([ xX])\]\s*(.*)$/);
+      if (checkMatch) {
+        const indent = checkMatch[1] || '';
+        const content = checkMatch[3];
+        if (!content.trim() && !rightPart.trim()) {
+          // Empty checkbox on Enter -> clear checkbox prefix
+          updateLine(index, '');
+          return;
+        }
+        nextPrefix = `${indent}- [ ] `;
+      } else {
+        const bulletMatch = leftPart.match(/^(\s*)[-*]\s+(.*)$/);
+        if (bulletMatch) {
+          const indent = bulletMatch[1] || '';
+          const content = bulletMatch[2];
+          if (!content.trim() && !rightPart.trim()) {
+            updateLine(index, '');
+            return;
+          }
+          nextPrefix = `${indent}- `;
+        } else {
+          const numMatch = leftPart.match(/^(\s*)(\d+)\.\s+(.*)$/);
+          if (numMatch) {
+            const indent = numMatch[1] || '';
+            const num = parseInt(numMatch[2], 10);
+            const content = numMatch[3];
+            if (!content.trim() && !rightPart.trim()) {
+              updateLine(index, '');
+              return;
+            }
+            nextPrefix = `${indent}${num + 1}. `;
+          } else {
+            const quoteMatch = leftPart.match(/^(\s*)>\s+(.*)$/);
+            if (quoteMatch) {
+              const indent = quoteMatch[1] || '';
+              const content = quoteMatch[2];
+              if (!content.trim() && !rightPart.trim()) {
+                updateLine(index, '');
+                return;
+              }
+              nextPrefix = `${indent}> `;
+            }
+          }
+        }
+      }
+
+      const newLines = [...lines];
+      newLines[index] = leftPart;
+      newLines.splice(index + 1, 0, nextPrefix + rightPart);
+      onChange(newLines.join('\n'));
+      setActiveLineIndex(index + 1);
+      return;
+    }
+
+    // Backspace: merge with previous line if at start
+    if (e.key === 'Backspace' && start === 0) {
+      if (index > 0) {
+        e.preventDefault();
+        const prevLine = lines[index - 1];
+        const prevLen = prevLine.length;
+        const newLines = [...lines];
+        newLines[index - 1] = prevLine + val;
+        newLines.splice(index, 1);
+        onChange(newLines.join('\n'));
+        setActiveLineIndex(index - 1);
+        setTimeout(() => {
+          const prevEl = lineInputRefs.current[index - 1];
+          if (prevEl) prevEl.setSelectionRange(prevLen, prevLen);
+        }, 10);
+      }
+      return;
+    }
+
+    // Arrow navigation between lines
+    if (e.key === 'ArrowUp') {
+      if (index > 0) {
+        e.preventDefault();
+        setActiveLineIndex(index - 1);
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      if (index < lines.length - 1) {
+        e.preventDefault();
+        setActiveLineIndex(index + 1);
+      }
+      return;
+    }
+
+    // Tab / Shift+Tab indentation
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      if (e.shiftKey) {
+        if (val.startsWith('  ')) {
+          updateLine(index, val.substring(2));
+        }
+      } else {
+        updateLine(index, '  ' + val);
+      }
+      return;
+    }
+
+    // Ctrl+B / Cmd+B for bold
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'b' || e.key === 'B')) {
+      e.preventDefault();
+      const end = input.selectionEnd;
+      const selected = val.substring(start, end) || 'bold';
+      const replacement = `**${selected}**`;
+      updateLine(index, val.substring(0, start) + replacement + val.substring(end));
+      return;
+    }
+
+    // Ctrl+I / Cmd+I for italic
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'i' || e.key === 'I')) {
+      e.preventDefault();
+      const end = input.selectionEnd;
+      const selected = val.substring(start, end) || 'italic';
+      const replacement = `*${selected}*`;
+      updateLine(index, val.substring(0, start) + replacement + val.substring(end));
+      return;
+    }
+
+    // Escape to blur and show rendered output
+    if (e.key === 'Escape') {
+      setActiveLineIndex(null);
+    }
+  };
+
+  const insertToolbarFormat = (prefix, suffix = '', placeholder = '') => {
+    const targetIdx = activeLineIndex !== null ? activeLineIndex : lines.length - 1;
+    const currentText = lines[targetIdx] || '';
+    const newText = currentText ? `${currentText}\n${prefix}${placeholder}${suffix}` : `${prefix}${placeholder}${suffix}`;
+    
+    if (activeLineIndex !== null) {
+      updateLine(targetIdx, `${prefix}${currentText || placeholder}${suffix}`);
+    } else {
+      const newLines = [...lines, `${prefix}${placeholder}${suffix}`];
+      onChange(newLines.join('\n'));
+      setActiveLineIndex(newLines.length - 1);
+    }
+  };
+
+  // Render inactive preview for a specific line
+  const renderInactiveLine = (line, idx) => {
+    // Empty line click target
+    if (!line || !line.trim()) {
+      return (
+        <div 
+          onClick={() => setActiveLineIndex(idx)}
+          className="h-6 w-full hover:bg-neutral-900/40 rounded cursor-text transition-colors"
+          title="Click to write here"
+        />
+      );
+    }
+
+    // Divider
+    if (/^(\s*[-*_]\s*){3,}$/.test(line)) {
+      return (
+        <div onClick={() => setActiveLineIndex(idx)} className="cursor-text py-1 group">
+          <hr className="border-neutral-800 group-hover:border-neutral-600 transition" />
+        </div>
+      );
+    }
+
+    // Headings (NO horizontal rule / border-b)
+    if (line.startsWith('# ')) {
+      return (
+        <h1 
+          onClick={() => setActiveLineIndex(idx)}
+          className="text-xl font-bold text-white py-1 cursor-text hover:text-neutral-100 transition"
+        >
+          {formatInlineMarkdown(line.slice(2))}
+        </h1>
+      );
+    }
+
+    if (line.startsWith('## ')) {
+      return (
+        <h2 
+          onClick={() => setActiveLineIndex(idx)}
+          className="text-lg font-bold text-neutral-100 py-1 cursor-text hover:text-white transition"
+        >
+          {formatInlineMarkdown(line.slice(3))}
+        </h2>
+      );
+    }
+
+    if (line.startsWith('### ')) {
+      return (
+        <h3 
+          onClick={() => setActiveLineIndex(idx)}
+          className="text-base font-semibold text-neutral-200 py-0.5 cursor-text hover:text-white transition"
+        >
+          {formatInlineMarkdown(line.slice(4))}
+        </h3>
+      );
+    }
+
+    // Interactive Checklist
+    const checkMatch = line.match(/^(\s*)-\s*\[([ xX])\]\s*(.*)$/);
+    if (checkMatch) {
+      const isChecked = checkMatch[2].toLowerCase() === 'x';
+      return (
+        <div 
+          onClick={() => setActiveLineIndex(idx)}
+          className="flex items-start gap-2.5 py-0.5 group cursor-text"
+        >
+          <input 
+            type="checkbox"
+            checked={isChecked}
+            onChange={(e) => {
+              e.stopPropagation();
+              toggleCheckbox(idx);
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="mt-1 h-3.5 w-3.5 rounded border-neutral-700 bg-black text-white cursor-pointer accent-white"
+          />
+          <span className={`text-xs sm:text-sm leading-relaxed transition ${isChecked ? 'line-through text-neutral-500' : 'text-neutral-200 group-hover:text-white'}`}>
+            {formatInlineMarkdown(checkMatch[3])}
+          </span>
+        </div>
+      );
+    }
+
+    // Bullet item
+    const bulletMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
+    if (bulletMatch) {
+      return (
+        <div 
+          onClick={() => setActiveLineIndex(idx)}
+          className="flex items-start gap-2 py-0.5 pl-2 cursor-text group"
+        >
+          <span className="text-neutral-500 select-none text-xs leading-relaxed">•</span>
+          <span className="text-xs sm:text-sm text-neutral-200 group-hover:text-white leading-relaxed">
+            {formatInlineMarkdown(bulletMatch[2])}
+          </span>
+        </div>
+      );
+    }
+
+    // Numbered item
+    const numMatch = line.match(/^(\s*)(\d+)\.\s+(.*)$/);
+    if (numMatch) {
+      return (
+        <div 
+          onClick={() => setActiveLineIndex(idx)}
+          className="flex items-start gap-2 py-0.5 pl-2 cursor-text group"
+        >
+          <span className="text-neutral-500 select-none text-xs font-mono">{numMatch[2]}.</span>
+          <span className="text-xs sm:text-sm text-neutral-200 group-hover:text-white leading-relaxed">
+            {formatInlineMarkdown(numMatch[3])}
+          </span>
+        </div>
+      );
+    }
+
+    // Blockquote
+    if (line.startsWith('>')) {
+      return (
+        <blockquote 
+          onClick={() => setActiveLineIndex(idx)}
+          className="border-l-2 border-neutral-600 pl-3 py-1 my-1 text-neutral-300 italic bg-neutral-900/30 rounded-r text-xs sm:text-sm cursor-text hover:border-neutral-400 transition"
+        >
+          {formatInlineMarkdown(line.slice(1).trim())}
+        </blockquote>
+      );
+    }
+
+    // Regular line
+    return (
+      <p 
+        onClick={() => setActiveLineIndex(idx)}
+        className="text-xs sm:text-sm text-neutral-300 leading-relaxed py-0.5 cursor-text hover:text-white transition"
+      >
+        {formatInlineMarkdown(line)}
+      </p>
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-2 pt-2 border-t border-neutral-800/80">
+      
+      {/* Obsidian Header Toolbar */}
+      <div className="flex items-center justify-between gap-2 flex-wrap pb-1">
+        
+        {/* Left: Live Status & Source Mode Switcher */}
+        <div className="flex items-center gap-3">
+          <div className="flex items-center bg-neutral-950 p-1 rounded-xl border border-neutral-800 text-xs">
+            <button
+              onClick={() => setIsFullSourceMode(false)}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg font-semibold transition ${
+                !isFullSourceMode ? 'bg-white text-black shadow' : 'text-neutral-400 hover:text-white'
+              }`}
+              title="Obsidian Live Preview: Active line is raw source; inactive lines are rendered output"
+            >
+              <Eye size={12} />
+              <span>Live Preview</span>
+            </button>
+            <button
+              onClick={() => setIsFullSourceMode(true)}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg font-semibold transition ${
+                isFullSourceMode ? 'bg-white text-black shadow' : 'text-neutral-400 hover:text-white'
+              }`}
+              title="Full Raw Markdown Editor"
+            >
+              <Pencil size={12} />
+              <span>Source</span>
+            </button>
+          </div>
+
+          <div className="text-[11px] text-neutral-500 font-mono hidden sm:inline">
+            {words} words • {chars} chars
+          </div>
+        </div>
+
+        {/* Right: Formatting Tools */}
+        <div className="flex items-center gap-1 bg-neutral-950 p-1 rounded-xl border border-neutral-800 text-neutral-400">
+          <button 
+            onClick={() => insertToolbarFormat('**', '**', 'bold')} 
+            title="Bold (Ctrl+B)" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <Bold size={13} />
+          </button>
+          <button 
+            onClick={() => insertToolbarFormat('*', '*', 'italic')} 
+            title="Italic (Ctrl+I)" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <Italic size={13} />
+          </button>
+          <button 
+            onClick={() => insertToolbarFormat('# ', '', 'Heading 1')} 
+            title="Heading 1" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <Heading1 size={13} />
+          </button>
+          <button 
+            onClick={() => insertToolbarFormat('## ', '', 'Heading 2')} 
+            title="Heading 2" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <Heading2 size={13} />
+          </button>
+          <button 
+            onClick={() => insertToolbarFormat('- [ ] ', '', 'New task')} 
+            title="Task Checklist" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <CheckSquare size={13} />
+          </button>
+          <button 
+            onClick={() => insertToolbarFormat('- ', '', 'List item')} 
+            title="Bullet List" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <List size={13} />
+          </button>
+          <button 
+            onClick={() => insertToolbarFormat('1. ', '', 'Numbered item')} 
+            title="Numbered List" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <ListOrdered size={13} />
+          </button>
+          <button 
+            onClick={() => insertToolbarFormat('> ', '', 'Quote')} 
+            title="Blockquote" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <Quote size={13} />
+          </button>
+          <button 
+            onClick={() => insertToolbarFormat('`', '`', 'code')} 
+            title="Inline Code" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <Code size={13} />
+          </button>
+          <button 
+            onClick={() => insertToolbarFormat('\n---\n', '', '')} 
+            title="Divider" 
+            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
+          >
+            <Minus size={13} />
+          </button>
+        </div>
+
+      </div>
+
+      {/* Editor Body */}
+      {isFullSourceMode ? (
+        <textarea 
+          ref={rawTextareaRef}
+          value={value || ''}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="Type markdown notes, thoughts, checklists (- [ ]), or headings (#)..."
+          rows={10}
+          className="w-full bg-neutral-950 text-white placeholder-neutral-600 text-xs sm:text-sm p-4 rounded-xl border border-neutral-800 focus:outline-none focus:border-white leading-relaxed resize-none font-mono"
+        />
+      ) : (
+        <div 
+          className="w-full bg-neutral-950 min-h-[220px] max-h-[460px] overflow-y-auto p-4 rounded-xl border border-neutral-800 flex flex-col gap-0.5"
+          onClick={(e) => {
+            // If clicking empty container padding at bottom, focus last line or append
+            if (e.target === e.currentTarget) {
+              if (lines.length === 0 || (lines.length === 1 && !lines[0])) {
+                setActiveLineIndex(0);
+              } else {
+                const newLines = [...lines, ''];
+                onChange(newLines.join('\n'));
+                setActiveLineIndex(newLines.length - 1);
+              }
+            }
+          }}
+        >
+          {lines.map((line, idx) => {
+            const isActive = activeLineIndex === idx;
+
+            if (isActive) {
+              return (
+                <div key={idx} className="w-full py-0.5 flex items-center gap-2">
+                  <span className="text-[10px] text-neutral-600 font-mono select-none w-5 text-right shrink-0">
+                    {idx + 1}
+                  </span>
+                  <input
+                    ref={(el) => (lineInputRefs.current[idx] = el)}
+                    type="text"
+                    value={line}
+                    onChange={(e) => updateLine(idx, e.target.value)}
+                    onKeyDown={(e) => handleLineKeyDown(e, idx)}
+                    onBlur={() => {
+                      // Slight timeout so click on another line registers before blur resets
+                      setTimeout(() => {
+                        setActiveLineIndex((current) => (current === idx ? null : current));
+                      }, 150);
+                    }}
+                    className="flex-1 bg-black text-white font-mono text-xs sm:text-sm px-2.5 py-1 rounded-lg border border-neutral-700 focus:border-white focus:outline-none"
+                    placeholder="Type markdown or text..."
+                  />
+                </div>
+              );
+            }
+
+            return (
+              <div key={idx} className="w-full group/line flex items-start gap-2">
+                <span className="text-[10px] text-neutral-700 font-mono select-none w-5 text-right shrink-0 opacity-0 group-hover/line:opacity-100 transition pt-1">
+                  {idx + 1}
+                </span>
+                <div className="flex-1 min-w-0">
+                  {renderInactiveLine(line, idx)}
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Bottom click area to append new line */}
+          <div 
+            onClick={() => {
+              const newLines = [...lines, ''];
+              onChange(newLines.join('\n'));
+              setActiveLineIndex(newLines.length - 1);
+            }}
+            className="py-3 text-neutral-600 hover:text-neutral-400 text-xs cursor-text flex items-center gap-1.5 mt-2 transition"
+          >
+            <Plus size={12} />
+            <span>Click to add line or note...</span>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
+
+// Desktop-Grade Dynamic Floating Studio Window (Movable, Resizable, Fullscreen, Native Blob URL for large PDFs)
+function FloatingStudioWindow({ item, onClose }) {
+  const [pos, setPos] = useState({ x: 80, y: 50 });
+  const [size, setSize] = useState({ width: 880, height: 600 });
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [blobUrl, setBlobUrl] = useState(null);
+
+  useEffect(() => {
+    if (item?.url) {
+      const safeUrl = dataUrlToBlobUrl(item.url);
+      setBlobUrl(safeUrl);
+      return () => {
+        if (safeUrl && safeUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(safeUrl);
+        }
+      };
+    }
+  }, [item?.url]);
+
+  // Center window on initial appearance
+  useEffect(() => {
+    const defaultW = Math.min(920, window.innerWidth - 60);
+    const defaultH = Math.min(680, window.innerHeight - 80);
+    setSize({ width: defaultW, height: defaultH });
+    setPos({
+      x: Math.max(20, Math.floor((window.innerWidth - defaultW) / 2)),
+      y: Math.max(30, Math.floor((window.innerHeight - defaultH) / 2))
+    });
+  }, []);
+
+  // Draggable Titlebar
+  const handleMouseDownDrag = (e) => {
+    if (isMaximized) return;
+    if (e.target.closest('button') || e.target.closest('a')) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startPosX = pos.x;
+    const startPosY = pos.y;
+
+    const handleMouseMove = (moveEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      setPos({
+        x: Math.max(10, Math.min(window.innerWidth - 120, startPosX + dx)),
+        y: Math.max(10, Math.min(window.innerHeight - 80, startPosY + dy))
+      });
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  // Resizable Corner
+  const handleMouseDownResize = (e) => {
+    if (isMaximized) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startW = size.width;
+    const startH = size.height;
+
+    const handleMouseMove = (moveEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      setSize({
+        width: Math.max(380, Math.min(window.innerWidth - pos.x - 20, startW + dx)),
+        height: Math.max(260, Math.min(window.innerHeight - pos.y - 20, startH + dy))
+      });
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  if (!item) return null;
+
+  const activeUrl = blobUrl || item.url;
+  const isPdf = item.name?.toLowerCase().endsWith('.pdf') || item.type?.includes('pdf');
+  const isSvg = item.name?.toLowerCase().endsWith('.svg') || item.type?.includes('svg');
+  const isImage = isSvg || item.type?.includes('image') || /\.(png|jpe?g|webp|gif)$/i.test(item.name || '');
+  const isVideo = item.type?.includes('video') || /\.(mp4|webm|mov)$/i.test(item.name || '') || item.isVideo;
+  const isAudio = item.type?.includes('audio') || /\.(mp3|wav|ogg|m4a|weba)$/i.test(item.name || '') || item.isAudio;
+
+  return (
+    <div 
+      className={`fixed z-50 flex flex-col bg-neutral-950 border border-neutral-700/80 rounded-2xl shadow-2xl overflow-hidden backdrop-blur-xl ${
+        isMaximized ? 'inset-3 w-auto h-auto' : ''
+      }`}
+      style={!isMaximized ? { left: `${pos.x}px`, top: `${pos.y}px`, width: `${size.width}px`, height: `${size.height}px` } : {}}
+    >
+      {/* Dynamic Draggable Header */}
+      <div 
+        onMouseDown={handleMouseDownDrag}
+        className="flex items-center justify-between px-4 py-3 bg-neutral-900 border-b border-neutral-800 cursor-move select-none shrink-0"
+      >
+        <div className="flex items-center gap-2.5 min-w-0 pr-3">
+          <Move size={14} className="text-neutral-500 shrink-0" />
+          <Paperclip size={15} className="text-neutral-400 shrink-0" />
+          <span className="font-bold text-xs sm:text-sm text-white truncate max-w-xs sm:max-w-md">
+            {item.name || 'Document Studio'}
+          </span>
+          {item.size && (
+            <span className="text-[10px] bg-neutral-800 text-neutral-400 px-2 py-0.5 rounded font-mono shrink-0 hidden sm:inline">
+              {item.size}
+            </span>
+          )}
+        </div>
+
+        {/* Window Controls */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {activeUrl && (
+            <button
+              onClick={() => window.open(activeUrl, '_blank')}
+              title="Open in Native Browser Tab"
+              className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition flex items-center gap-1 text-xs"
+            >
+              <ExternalLink size={13} />
+              <span className="hidden md:inline text-[11px]">New Tab</span>
+            </button>
+          )}
+
+          {activeUrl && (
+            <a
+              href={activeUrl}
+              download={item.name || 'download'}
+              title="Download File"
+              className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition flex items-center gap-1 text-xs"
+            >
+              <Download size={13} />
+            </a>
+          )}
+
+          <button
+            onClick={() => setIsMaximized(!isMaximized)}
+            title={isMaximized ? "Restore Window" : "Maximize Window"}
+            className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition"
+          >
+            {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+          </button>
+
+          <button
+            onClick={onClose}
+            title="Close Window"
+            className="p-1.5 rounded-lg bg-neutral-800 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 transition"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* Window Content Canvas */}
+      <div className="flex-1 bg-black p-3 overflow-hidden flex items-center justify-center relative">
+        {isPdf ? (
+          <object 
+            data={activeUrl} 
+            type="application/pdf" 
+            className="w-full h-full rounded-xl bg-neutral-900 border border-neutral-800"
+          >
+            <iframe 
+              src={activeUrl} 
+              title={item.name} 
+              className="w-full h-full rounded-xl border-0 bg-neutral-900" 
+            />
+            <div className="text-center p-6 text-neutral-400 text-xs">
+              <p>Previewing large PDF document.</p>
+              <a 
+                href={activeUrl} 
+                target="_blank" 
+                rel="noreferrer" 
+                className="mt-2 inline-flex items-center gap-1 text-white underline font-semibold"
+              >
+                <ExternalLink size={12} /> Open in browser tab
+              </a>
+            </div>
+          </object>
+        ) : isImage ? (
+          <div className="w-full h-full flex items-center justify-center overflow-auto p-2">
+            <img 
+              src={activeUrl} 
+              alt={item.name} 
+              className="max-w-full max-h-full object-contain rounded-lg shadow-2xl" 
+            />
+          </div>
+        ) : isVideo ? (
+          <div className="w-full h-full flex items-center justify-center p-2">
+            <video 
+              controls 
+              src={activeUrl} 
+              className="max-w-full max-h-full rounded-xl border border-neutral-800 shadow-2xl" 
+            />
+          </div>
+        ) : isAudio ? (
+          <div className="flex flex-col items-center justify-center gap-4 p-8 text-center">
+            <Volume2 size={48} className="text-white" />
+            <h4 className="text-base font-bold text-white">{item.name || 'Audio Memo'}</h4>
+            <audio controls src={activeUrl} className="w-full max-w-md h-10" />
+          </div>
+        ) : (
+          <iframe 
+            src={activeUrl} 
+            title={item.name} 
+            className="w-full h-full rounded-xl border border-neutral-800 bg-neutral-950" 
+          />
+        )}
+      </div>
+
+      {/* Resizing Handle (Bottom-Right Corner) */}
+      {!isMaximized && (
+        <div 
+          onMouseDown={handleMouseDownResize}
+          className="absolute bottom-1 right-1 p-1 text-neutral-600 hover:text-white cursor-se-resize select-none transition"
+          title="Drag to resize window"
+        >
+          <GripVertical size={14} className="rotate-45" />
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('feed'); // 'feed' | 'workstation' | 'vault'
@@ -80,17 +962,29 @@ export default function App() {
   const [isAddingPhase, setIsAddingPhase] = useState(false);
   const [newPhaseName, setNewPhaseName] = useState('');
   const [isVaultPickerOpen, setIsVaultPickerOpen] = useState(false);
-  const [viewerDoc, setViewerDoc] = useState(null); // { name, url, type }
+  const [viewerDoc, setViewerDoc] = useState(null);
+
+  // Dynamic Floating Studio Window item (PDFs, docs, images, videos)
+  const [studioItem, setStudioItem] = useState(null);
+
+  // Column Resizing state
+  const [workstationSidebarWidth, setWorkstationSidebarWidth] = useState(290);
+  const [feedDirectoryWidth, setFeedDirectoryWidth] = useState(380);
+
+  // Vault Assets state (IndexedDB persistent vault store)
+  const [vaultAssets, setVaultAssets] = useState([]);
 
   // Hidden file inputs
   const imageInputRef = useRef(null);
   const docInputRef = useRef(null);
 
-  // Load tasks on mount from IndexedDB
+  // Load tasks & vault assets on mount from IndexedDB
   useEffect(() => {
     async function loadData() {
       const data = await getAllTasksFromDB();
       setTasks(data);
+      const vaultData = await getAllVaultAssetsFromDB();
+      setVaultAssets(vaultData);
     }
     loadData();
   }, []);
@@ -103,6 +997,138 @@ export default function App() {
     await deleteTaskFromDB(id);
     setTasks(prev => prev.filter(t => t.id !== id));
     if (selectedTaskId === id) setSelectedTaskId(null);
+  };
+
+  const registerAssetToVault = async (asset, taskTitle = '') => {
+    const vaultItem = {
+      ...asset,
+      sourceTask: taskTitle || 'Quick Capture',
+      registeredAt: Date.now()
+    };
+    await saveVaultAssetToDB(vaultItem);
+    setVaultAssets(prev => {
+      const filtered = prev.filter(v => (v.id ? v.id !== asset.id : v.url !== asset.url));
+      return [...filtered, vaultItem];
+    });
+  };
+
+  // Unified Vault asset collections combining persistent vaultAssets with any task references
+  const allVaultAudios = useMemo(() => {
+    const audioMap = new Map();
+    (vaultAssets || []).filter(v => v.type === 'audio' || v.isAudio || v.duration !== undefined || v.name?.includes('Voice Memo')).forEach(a => {
+      audioMap.set(a.url || a.id, a);
+    });
+    tasks.forEach(t => {
+      const list = (t.audios && t.audios.length > 0) ? t.audios : (t.audioUrl ? [{ id: t.id + '-audio', name: 'Voice Memo', url: t.audioUrl, duration: t.audioDuration }] : []);
+      list.forEach(a => {
+        if (!audioMap.has(a.url || a.id)) {
+          audioMap.set(a.url || a.id, { ...a, sourceTask: t.title });
+        }
+      });
+    });
+    return Array.from(audioMap.values());
+  }, [vaultAssets, tasks]);
+
+  const allVaultDocs = useMemo(() => {
+    const docMap = new Map();
+    (vaultAssets || []).filter(v => v.type === 'document' || (!v.type && !v.duration && !v.name?.match(/\.(png|jpe?g|webp|gif|svg)$/i) && !v.isAudio)).forEach(d => {
+      docMap.set(d.url || d.id, d);
+    });
+    tasks.forEach(t => {
+      (t.documents || []).forEach(d => {
+        if (!docMap.has(d.url || d.id)) {
+          docMap.set(d.url || d.id, { ...d, sourceTask: t.title });
+        }
+      });
+    });
+    return Array.from(docMap.values());
+  }, [vaultAssets, tasks]);
+
+  const allVaultImages = useMemo(() => {
+    const imgMap = new Map();
+    (vaultAssets || []).filter(v => v.type === 'image' || v.name?.match(/\.(png|jpe?g|webp|gif|svg)$/i) || v.url?.startsWith('data:image/')).forEach(img => {
+      imgMap.set(img.url || img.id, img);
+    });
+    tasks.forEach(t => {
+      (t.images || []).forEach(img => {
+        if (!imgMap.has(img.url || img.id)) {
+          imgMap.set(img.url || img.id, { ...img, sourceTask: t.title });
+        }
+      });
+    });
+    return Array.from(imgMap.values());
+  }, [vaultAssets, tasks]);
+
+  const handleDeleteVaultAsset = async (asset, category) => {
+    if (!confirm(`Permanently delete "${asset.name || 'this item'}" from Vault and all tasks?`)) return;
+    const targetId = asset.id;
+    const targetUrl = asset.url;
+    if (targetId) {
+      await deleteVaultAssetFromDB(targetId);
+      setVaultAssets(prev => prev.filter(v => v.id !== targetId));
+    } else {
+      setVaultAssets(prev => prev.filter(v => v.url !== targetUrl));
+    }
+    // Remove reference from all tasks
+    setTasks(prev => prev.map(t => {
+      let changed = false;
+      let updatedTask = { ...t };
+      if (category === 'audio') {
+        const filtered = (t.audios || []).filter(a => (targetId ? a.id !== targetId : a.url !== targetUrl));
+        if (filtered.length !== (t.audios || []).length || t.audioUrl === targetUrl) {
+          changed = true;
+          updatedTask.audios = filtered;
+          updatedTask.audioUrl = filtered[0]?.url || null;
+          updatedTask.audioDuration = filtered[0]?.duration || 0;
+        }
+      } else if (category === 'doc') {
+        const filtered = (t.documents || []).filter(d => (targetId ? d.id !== targetId : (d.url !== targetUrl && d.name !== asset.name)));
+        if (filtered.length !== (t.documents || []).length) {
+          changed = true;
+          updatedTask.documents = filtered;
+        }
+      } else if (category === 'image') {
+        const filtered = (t.images || []).filter(im => (targetId ? im.id !== targetId : im.url !== targetUrl));
+        if (filtered.length !== (t.images || []).length) {
+          changed = true;
+          updatedTask.images = filtered;
+        }
+      }
+      if (changed) persistTask(updatedTask);
+      return updatedTask;
+    }));
+  };
+
+  const handleSidebarResizeStart = (e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = workstationSidebarWidth;
+    const handleMouseMove = (moveEvent) => {
+      const newWidth = Math.max(200, Math.min(520, startWidth + (moveEvent.clientX - startX)));
+      setWorkstationSidebarWidth(newWidth);
+    };
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  const handleFeedDirectoryResizeStart = (e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = feedDirectoryWidth;
+    const handleMouseMove = (moveEvent) => {
+      const newWidth = Math.max(280, Math.min(650, startWidth + (startX - moveEvent.clientX)));
+      setFeedDirectoryWidth(newWidth);
+    };
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
   };
 
   // Close settings on outside click
@@ -257,39 +1283,23 @@ export default function App() {
     }
   };
 
-  // Image Upload handler
-  const handleImageUpload = (e) => {
-    const files = Array.from(e.target.files || []);
-    files.forEach(file => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        setImagesDraft(prev => [...prev, {
-          id: Date.now() + Math.random().toString(),
-          name: file.name,
-          url: event.target.result
-        }]);
-      };
-      reader.readAsDataURL(file);
-    });
+  // Image Upload handler (supports Ctrl+LMB multiple files)
+  const handleImageUpload = async (e) => {
+    const fileList = e.target.files;
+    if (fileList && fileList.length > 0) {
+      const parsed = await readFilesAsDataURLs(fileList);
+      setImagesDraft(prev => [...prev, ...parsed]);
+    }
     e.target.value = '';
   };
 
-  // Document Upload handler
-  const handleDocUpload = (e) => {
-    const files = Array.from(e.target.files || []);
-    files.forEach(file => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        setDocsDraft(prev => [...prev, {
-          id: Date.now() + Math.random().toString(),
-          name: file.name,
-          size: (file.size / 1024).toFixed(1) + ' KB',
-          type: file.type || (file.name.endsWith('.pdf') ? 'application/pdf' : file.name.endsWith('.svg') ? 'image/svg+xml' : 'text/plain'),
-          url: event.target.result
-        }]);
-      };
-      reader.readAsDataURL(file);
-    });
+  // Document Upload handler (supports Ctrl+LMB multiple files)
+  const handleDocUpload = async (e) => {
+    const fileList = e.target.files;
+    if (fileList && fileList.length > 0) {
+      const parsed = await readFilesAsDataURLs(fileList);
+      setDocsDraft(prev => [...prev, ...parsed]);
+    }
     e.target.value = '';
   };
 
@@ -314,27 +1324,57 @@ export default function App() {
     if (appendTaskId) {
       const target = tasks.find(t => t.id === appendTaskId);
       if (target) {
+        const existingAudios = (target.audios && target.audios.length > 0)
+          ? target.audios
+          : (target.audioUrl ? [{ id: 'audio-legacy-' + target.id, name: 'Voice Memo', url: target.audioUrl, duration: target.audioDuration || 1, createdAt: target.createdAt || Date.now() }] : []);
+
+        const appendedAudios = audioDraft ? [
+          ...existingAudios,
+          {
+            id: 'audio-' + Date.now(),
+            name: `Voice Memo ${existingAudios.length + 1}`,
+            url: audioDraft.url,
+            duration: audioDraft.duration,
+            createdAt: Date.now()
+          }
+        ] : existingAudios;
+
         const updated = {
           ...target,
           lastInteractedAt: Date.now(),
           description: target.description 
             ? `${target.description}\n\n${inputText.trim()}`
             : inputText.trim(),
-          subtasks: [...target.subtasks, ...subtasksDraft],
+          subtasks: [...(target.subtasks || []), ...subtasksDraft],
           images: [...(target.images || []), ...imagesDraft],
           documents: [...(target.documents || []), ...docsDraft],
           videoLink: videoLinkDraft.trim() || target.videoLink,
-          audioUrl: audioDraft ? audioDraft.url : target.audioUrl,
-          audioDuration: audioDraft ? audioDraft.duration : target.audioDuration
+          audios: appendedAudios,
+          audioUrl: appendedAudios[0]?.url || null,
+          audioDuration: appendedAudios[0]?.duration || 0
         };
         await persistTask(updated);
         setTasks(prev => prev.map(t => t.id === appendTaskId ? updated : t));
+
+        // Register to Vault
+        for (const doc of docsDraft) await registerAssetToVault(doc, target.title);
+        for (const img of imagesDraft) await registerAssetToVault(img, target.title);
+        if (audioDraft) await registerAssetToVault({ id: 'audio-' + Date.now(), name: `Voice Memo`, url: audioDraft.url, duration: audioDraft.duration }, target.title);
+
         resetInputs();
         return;
       }
     }
 
     // New task creation
+    const newAudios = audioDraft ? [{
+      id: 'audio-' + Date.now(),
+      name: 'Voice Memo 1',
+      url: audioDraft.url,
+      duration: audioDraft.duration,
+      createdAt: Date.now()
+    }] : [];
+
     const newTask = {
       id: Date.now().toString(),
       title: inputText.trim() || 'Quick Capture',
@@ -350,11 +1390,18 @@ export default function App() {
       videoLink: videoLinkDraft.trim(),
       audioUrl: audioDraft ? audioDraft.url : null,
       audioDuration: audioDraft ? audioDraft.duration : 0,
+      audios: newAudios,
       tags: extractTags(inputText + ' ' + descriptionText)
     };
 
     await persistTask(newTask);
     setTasks(prev => [newTask, ...prev]);
+
+    // Register to Vault
+    for (const doc of docsDraft) await registerAssetToVault(doc, newTask.title);
+    for (const img of imagesDraft) await registerAssetToVault(img, newTask.title);
+    for (const aud of newAudios) await registerAssetToVault(aud, newTask.title);
+
     resetInputs();
   };
 
@@ -663,10 +1710,10 @@ export default function App() {
 
         {/* ═══════════ TAB 1: TASK FEED ═══════════ */}
         {activeTab === 'feed' && (
-          <div className={isDirectoryOpen ? "grid grid-cols-1 lg:grid-cols-12 gap-8" : "max-w-2xl mx-auto flex flex-col gap-6"}>
+          <div className={isDirectoryOpen ? "flex flex-col lg:flex-row gap-6 items-start w-full" : "max-w-2xl mx-auto flex flex-col gap-6 w-full"}>
             
             {/* Primary Column: Input Box & Feed Cards */}
-            <div className={isDirectoryOpen ? "lg:col-span-7 flex flex-col gap-6" : "w-full flex flex-col gap-6"}>
+            <div className="flex-1 min-w-0 flex flex-col gap-6 w-full">
 
               {/* Complete Input Box */}
               <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-5 shadow-lg flex flex-col gap-3">
@@ -1028,26 +2075,39 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* Working Audio Waveform Player */}
-                      {task.audioUrl && (
-                        <div className="mt-3 p-3 bg-black border border-neutral-800 rounded-xl flex items-center justify-between gap-3">
-                          <div className="flex items-center gap-2.5">
-                            <button 
-                              onClick={() => togglePlayAudio(task.id, task.audioUrl)}
-                              className="p-2 rounded-lg bg-white text-black hover:bg-neutral-200 transition"
-                            >
-                              {playingAudioId === task.id ? <Pause size={14} /> : <Play size={14} />}
-                            </button>
-                            <div className="text-xs">
-                              <span className="font-semibold text-white">Voice Note</span>
-                              <span className="text-neutral-500 ml-2">({task.audioDuration || 1}s)</span>
-                            </div>
+                      {/* Working Audio Waveform Player / Audio Memos */}
+                      {((task.audios && task.audios.length > 0) || task.audioUrl) && (() => {
+                        const feedAudios = (task.audios && task.audios.length > 0)
+                          ? task.audios
+                          : [{ id: 'audio-legacy-' + task.id, name: 'Voice Note', url: task.audioUrl, duration: task.audioDuration || 1 }];
+                        return (
+                          <div className="mt-3 space-y-2">
+                            {feedAudios.map((aItem, aIdx) => {
+                              const audioKey = aItem.id || `${task.id}-aud-${aIdx}`;
+                              const isPlaying = playingAudioId === audioKey;
+                              return (
+                                <div key={audioKey} className="p-3 bg-black border border-neutral-800 rounded-xl flex items-center justify-between gap-3">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <button 
+                                      onClick={() => togglePlayAudio(audioKey, aItem.url)}
+                                      className="p-2 rounded-lg bg-white text-black hover:bg-neutral-200 transition shrink-0"
+                                    >
+                                      {isPlaying ? <Pause size={14} /> : <Play size={14} />}
+                                    </button>
+                                    <div className="text-xs truncate">
+                                      <span className="font-semibold text-white truncate">{aItem.name || 'Voice Note'}</span>
+                                      {aItem.duration > 0 && <span className="text-neutral-500 ml-2 font-mono">({aItem.duration}s)</span>}
+                                    </div>
+                                  </div>
+                                  <span className="text-[11px] text-neutral-500 font-mono shrink-0">
+                                    {isPlaying ? 'Playing...' : 'Audio ready'}
+                                  </span>
+                                </div>
+                              );
+                            })}
                           </div>
-                          <span className="text-[11px] text-neutral-500 font-mono">
-                            {playingAudioId === task.id ? 'Playing...' : 'Audio ready'}
-                          </span>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       {/* Real Image Thumbnails in Feed */}
                       {task.images && task.images.length > 0 && (
@@ -1057,7 +2117,7 @@ export default function App() {
                               key={idx} 
                               src={img.url} 
                               alt={img.name} 
-                              onClick={() => setLightboxImageUrl(img.url)}
+                              onClick={() => setStudioItem({ ...img, type: 'image' })}
                               className="h-28 w-full object-cover rounded-xl border border-neutral-800 hover:border-neutral-600 cursor-pointer transition"
                             />
                           ))}
@@ -1070,7 +2130,8 @@ export default function App() {
                           {task.documents.map((doc, idx) => (
                             <div 
                               key={idx}
-                              className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-neutral-900 border border-neutral-800 text-neutral-200 text-xs font-medium"
+                              onClick={() => setStudioItem(doc)}
+                              className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-neutral-900 border border-neutral-800 hover:border-neutral-700 text-neutral-200 hover:text-white text-xs font-medium cursor-pointer transition"
                             >
                               <Paperclip size={13} />
                               <span className="truncate max-w-[140px]">{doc.name}</span>
@@ -1129,118 +2190,127 @@ export default function App() {
 
             </div>
 
-            {/* ── RIGHT COLUMN: TOGGLEABLE TASK DIRECTORY (Clean, No Heading) ── */}
+            {/* ── RIGHT COLUMN: TOGGLEABLE & RESIZABLE TASK DIRECTORY ── */}
             {isDirectoryOpen && (
-              <div className="lg:col-span-5 flex flex-col gap-4">
-                <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-5 flex flex-col gap-3.5 sticky top-20">
-                  
-                  {/* Search Bar */}
-                  <div className="relative">
-                    <Search size={16} className="absolute left-3.5 top-3 text-neutral-500" />
-                    <input 
-                      type="text" 
-                      value={directorySearch}
-                      onChange={(e) => setDirectorySearch(e.target.value)}
-                      placeholder="Search directory..."
-                      className="w-full bg-black text-white placeholder-neutral-500 text-sm pl-10 pr-4 py-2.5 rounded-xl border border-neutral-800 focus:outline-none focus:border-white transition"
-                    />
-                  </div>
+              <>
+                {/* Draggable Vertical Splitter Divider */}
+                <div 
+                  onMouseDown={handleFeedDirectoryResizeStart}
+                  className="w-1.5 hover:w-2 bg-neutral-800 hover:bg-neutral-600 active:bg-white cursor-col-resize rounded-full self-stretch select-none transition-all hidden lg:block shrink-0"
+                  title="Drag to resize directory column width"
+                />
 
-                  {/* Filter Tabs */}
-                  <div className="flex items-center gap-1.5 bg-black p-1 rounded-xl border border-neutral-800 text-xs">
-                    <button 
-                      onClick={() => setDirectoryFilter('active')}
-                      className={`flex-1 py-1.5 rounded-lg font-medium transition ${
-                        directoryFilter === 'active' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
-                      }`}
-                    >
-                      Active ({activeTasks.length})
-                    </button>
-                    <button 
-                      onClick={() => setDirectoryFilter('completed')}
-                      className={`flex-1 py-1.5 rounded-lg font-medium transition ${
-                        directoryFilter === 'completed' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
-                      }`}
-                    >
-                      Done ({tasks.filter(t => t.completed).length})
-                    </button>
-                    <button 
-                      onClick={() => setDirectoryFilter('all')}
-                      className={`flex-1 py-1.5 rounded-lg font-medium transition ${
-                        directoryFilter === 'all' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
-                      }`}
-                    >
-                      All ({tasks.length})
-                    </button>
-                  </div>
+                <div style={{ width: `${feedDirectoryWidth}px` }} className="shrink-0 flex flex-col gap-4 max-w-full">
+                  <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-5 flex flex-col gap-3.5 sticky top-20">
+                    
+                    {/* Search Bar */}
+                    <div className="relative">
+                      <Search size={16} className="absolute left-3.5 top-3 text-neutral-500" />
+                      <input 
+                        type="text" 
+                        value={directorySearch}
+                        onChange={(e) => setDirectorySearch(e.target.value)}
+                        placeholder="Search directory..."
+                        className="w-full bg-black text-white placeholder-neutral-500 text-sm pl-10 pr-4 py-2.5 rounded-xl border border-neutral-800 focus:outline-none focus:border-white transition"
+                      />
+                    </div>
 
-                  {/* Task List */}
-                  <div className="flex flex-col gap-2 max-h-[550px] overflow-y-auto pr-1">
-                    {directoryTasks.map((t) => (
-                      <div 
-                        key={t.id}
-                        className="bg-black border border-neutral-800/80 hover:border-neutral-700 rounded-xl p-3 flex items-start justify-between gap-3 transition group"
+                    {/* Filter Tabs */}
+                    <div className="flex items-center gap-1.5 bg-black p-1 rounded-xl border border-neutral-800 text-xs">
+                      <button 
+                        onClick={() => setDirectoryFilter('active')}
+                        className={`flex-1 py-1.5 rounded-lg font-medium transition ${
+                          directoryFilter === 'active' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
+                        }`}
                       >
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          <button 
-                            onClick={() => handleToggleComplete(t.id)}
-                            className="mt-0.5 text-neutral-500 hover:text-white"
-                          >
-                            <CheckCircle2 size={16} className={t.completed ? 'text-white' : ''} />
-                          </button>
-                          <div className="min-w-0">
-                            <h4 className={`text-sm font-semibold truncate ${t.completed ? 'line-through text-neutral-500' : 'text-neutral-200'}`}>
-                              {t.title}
-                            </h4>
-                            <div className="flex items-center gap-2 mt-1 text-[11px] text-neutral-500">
-                              <span>{formatTimeAgo(t.createdAt)}</span>
-                              {t.audioUrl && <span>• Voice</span>}
-                              {t.images?.length > 0 && <span>• Image</span>}
-                              {t.documents?.length > 0 && <span>• Doc</span>}
+                        Active ({activeTasks.length})
+                      </button>
+                      <button 
+                        onClick={() => setDirectoryFilter('completed')}
+                        className={`flex-1 py-1.5 rounded-lg font-medium transition ${
+                          directoryFilter === 'completed' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        Done ({tasks.filter(t => t.completed).length})
+                      </button>
+                      <button 
+                        onClick={() => setDirectoryFilter('all')}
+                        className={`flex-1 py-1.5 rounded-lg font-medium transition ${
+                          directoryFilter === 'all' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        All ({tasks.length})
+                      </button>
+                    </div>
+
+                    {/* Task List */}
+                    <div className="flex flex-col gap-2 max-h-[550px] overflow-y-auto pr-1">
+                      {directoryTasks.map((t) => (
+                        <div 
+                          key={t.id}
+                          className="bg-black border border-neutral-800/80 hover:border-neutral-700 rounded-xl p-3 flex items-start justify-between gap-3 transition group"
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <button 
+                              onClick={() => handleToggleComplete(t.id)}
+                              className="mt-0.5 text-neutral-500 hover:text-white"
+                            >
+                              <CheckCircle2 size={16} className={t.completed ? 'text-white' : ''} />
+                            </button>
+                            <div className="min-w-0">
+                              <h4 className={`text-sm font-semibold truncate ${t.completed ? 'line-through text-neutral-500' : 'text-neutral-200'}`}>
+                                {t.title}
+                              </h4>
+                              <div className="flex items-center gap-2 mt-1 text-[11px] text-neutral-500">
+                                <span>{formatTimeAgo(t.createdAt)}</span>
+                                {t.audioUrl && <span>• Voice</span>}
+                                {t.images?.length > 0 && <span>• Image</span>}
+                                {t.documents?.length > 0 && <span>• Doc</span>}
+                              </div>
                             </div>
                           </div>
-                        </div>
 
-                        <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
-                          {!t.completed && (
+                          <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
+                            {!t.completed && (
+                              <button 
+                                onClick={() => handleDownvote(t.id)}
+                                title="Demote"
+                                className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-white"
+                              >
+                                <ArrowDown size={14} />
+                              </button>
+                            )}
                             <button 
-                              onClick={() => handleDownvote(t.id)}
-                              title="Demote"
+                              onClick={() => {
+                                setSelectedTaskId(t.id);
+                                setActiveTab('workstation');
+                              }}
+                              title="Open in Workstation"
                               className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-white"
                             >
-                              <ArrowDown size={14} />
+                              <Eye size={14} />
                             </button>
-                          )}
-                          <button 
-                            onClick={() => {
-                              setSelectedTaskId(t.id);
-                              setActiveTab('workstation');
-                            }}
-                            title="Open in Workstation"
-                            className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-white"
-                          >
-                            <Eye size={14} />
-                          </button>
-                          <button 
-                            onClick={() => removeTask(t.id)}
-                            title="Delete"
-                            className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-red-400"
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                            <button 
+                              onClick={() => removeTask(t.id)}
+                              title="Delete"
+                              className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-red-400"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      ))}
 
-                    {directoryTasks.length === 0 && (
-                      <div className="text-center py-8 text-neutral-500 text-xs">
-                        No tasks found in directory
-                      </div>
-                    )}
+                      {directoryTasks.length === 0 && (
+                        <div className="text-center py-8 text-neutral-500 text-xs">
+                          No tasks found in directory
+                        </div>
+                      )}
+                    </div>
+
                   </div>
-
                 </div>
-              </div>
+              </>
             )}
 
           </div>
@@ -1272,12 +2342,16 @@ export default function App() {
               </button>
             </div>
 
-            {/* Main Workstation Layout */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 flex-1 items-start">
+            {/* Main Workstation Layout (Resizable Columns & Dynamic Splitters) */}
+            <div className="flex flex-col lg:flex-row gap-4 flex-1 items-start w-full">
               
-              {/* ── PANEL 1: TASK SELECTOR (TOGGLEABLE) ── */}
+              {/* ── PANEL 1: TASK SELECTOR (TOGGLEABLE & RESIZABLE) ── */}
               {isWorkstationSidebarOpen && (
-                <div className="lg:col-span-3 bg-black border border-neutral-800 rounded-xl p-3 flex flex-col gap-2.5 sticky top-20 max-h-[640px]">
+                <>
+                  <div 
+                    style={{ width: `${workstationSidebarWidth}px` }}
+                    className="shrink-0 bg-black border border-neutral-800 rounded-xl p-3 flex flex-col gap-2.5 sticky top-20 max-h-[640px]"
+                  >
                   
                   {/* Task search (no redundant heading) */}
                   <div className="relative">
@@ -1323,8 +2397,11 @@ export default function App() {
                   <div className="flex flex-col gap-1.5 overflow-y-auto max-h-[480px] pr-1">
                     {directoryTasks.map(t => {
                       const isSelected = selectedTaskId === t.id;
-                      const totalSteps = (t.subtasks || []).length + (t.phases || []).reduce((acc, p) => acc + (p.subtasks?.length || 0), 0);
-                      const doneSteps = (t.subtasks || []).filter(s => s.done).length + (t.phases || []).reduce((acc, p) => acc + (p.subtasks?.filter(s => s.done)?.length || 0), 0);
+                      const tSteps = (t.phases && t.phases.length > 0)
+                        ? t.phases.flatMap(p => p.subtasks || [])
+                        : (t.subtasks || []);
+                      const totalSteps = tSteps.length;
+                      const doneSteps = tSteps.filter(s => s.done).length;
                       
                       return (
                         <button
@@ -1357,24 +2434,33 @@ export default function App() {
                     )}
                   </div>
                 </div>
-              )}
+
+                {/* Draggable Vertical Splitter Handle */}
+                <div 
+                  onMouseDown={handleSidebarResizeStart}
+                  className="w-1.5 hover:w-2 bg-neutral-800 hover:bg-neutral-600 active:bg-white cursor-col-resize rounded-full self-stretch select-none transition-all hidden lg:block shrink-0"
+                  title="Drag to resize task sidebar"
+                />
+              </>
+            )}
 
               {/* ── PANEL 2 & 3: ACTIVE TASK WORKBENCH ── */}
               {selectedTaskId ? (
                 (() => {
                   const current = tasks.find(t => t.id === selectedTaskId);
-                  if (!current) return <p className="lg:col-span-9 text-neutral-500">Task not found.</p>;
+                  if (!current) return <p className="flex-1 text-neutral-500">Task not found.</p>;
 
                   // Initialize phases if none exist
-                  const taskPhases = current.phases || (current.subtasks && current.subtasks.length > 0 ? [
-                    { id: 'default-p1', name: 'Checkpoints', subtasks: current.subtasks }
-                  ] : []);
+                  const taskPhases = (current.phases && current.phases.length > 0)
+                    ? current.phases
+                    : (current.subtasks && current.subtasks.length > 0 ? [
+                        { id: 'default-p1', name: 'Checkpoints', subtasks: current.subtasks }
+                      ] : []);
 
-                  // Overall progress
-                  const allSubtasks = [
-                    ...(current.subtasks || []),
-                    ...taskPhases.flatMap(p => p.subtasks || [])
-                  ];
+                  // Overall progress: Single source of truth from taskPhases (or current.subtasks if no phases)
+                  const allSubtasks = taskPhases.length > 0
+                    ? taskPhases.flatMap(p => p.subtasks || [])
+                    : (current.subtasks || []);
                   const totalSubtasks = allSubtasks.length;
                   const completedSubtasks = allSubtasks.filter(s => s.done).length;
                   const progressPct = totalSubtasks > 0 ? Math.round((completedSubtasks / totalSubtasks) * 100) : 0;
@@ -1390,32 +2476,45 @@ export default function App() {
                     setTasks(prev => prev.map(t => t.id === current.id ? updated : t));
                   };
 
-                  const workbenchColSpan = isWorkstationSidebarOpen ? "lg:col-span-9" : "lg:col-span-12";
+                  // Update phases helper: keeps phases & subtasks perfectly in sync with zero ghost steps
+                  const updatePhases = (updatedPhases) => {
+                    const flattened = updatedPhases.flatMap(p => p.subtasks || []);
+                    updateCurrentTask({
+                      phases: updatedPhases,
+                      subtasks: flattened
+                    });
+                  };
 
                   return (
-                    <div className={`${workbenchColSpan} grid grid-cols-1 xl:grid-cols-12 gap-5 items-start`}>
+                    <div className="flex-1 min-w-0 grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
                       
                       {/* CENTER: ACTION & PHASED ROADMAPS */}
                       <div className="xl:col-span-7 bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-5 shadow-sm">
                         
                         {/* Task Title & Mark Done Button on the Top Right */}
-                        <div className="flex items-center justify-between gap-3 border-b border-neutral-800/80 pb-3">
-                          <input 
-                            type="text" 
-                            value={current.title}
-                            onChange={(e) => updateCurrentTask({ title: e.target.value })}
-                            className="flex-1 bg-transparent text-xl font-bold text-white focus:outline-none border-b border-transparent focus:border-neutral-700"
-                          />
+                        <div className="flex items-center justify-between gap-3 border-b border-neutral-800/80 pb-3 flex-wrap sm:flex-nowrap">
+                          
+                          {/* Clear, Prominent Editable Task Name Container */}
+                          <div className="flex-1 flex items-center gap-2.5 bg-neutral-950 hover:bg-neutral-900 focus-within:bg-neutral-900 border border-neutral-800 hover:border-neutral-700 focus-within:border-white rounded-xl px-3.5 py-2 transition group shadow-sm min-w-[240px]">
+                            <Pencil size={16} className="text-neutral-500 group-hover:text-white group-focus-within:text-white shrink-0 transition" />
+                            <input 
+                              type="text" 
+                              value={current.title}
+                              onChange={(e) => updateCurrentTask({ title: e.target.value })}
+                              placeholder="Task Name (click to edit)..."
+                              className="w-full bg-transparent text-lg sm:text-xl font-bold text-white placeholder-neutral-500 focus:outline-none"
+                            />
+                          </div>
 
                           <button 
                             onClick={() => updateCurrentTask({ completed: !current.completed, completedAt: !current.completed ? Date.now() : null })}
-                            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition shrink-0 ${
+                            className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold border transition shrink-0 ${
                               current.completed 
                                 ? 'bg-white text-black border-white shadow' 
                                 : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
                             }`}
                           >
-                            <CheckCircle2 size={15} />
+                            <CheckCircle2 size={16} />
                             <span>{current.completed ? "Done" : "Mark Done"}</span>
                           </button>
                         </div>
@@ -1468,7 +2567,7 @@ export default function App() {
                                       ...taskPhases,
                                       { id: 'phase-' + Date.now(), name: newPhaseName.trim(), subtasks: [] }
                                     ];
-                                    updateCurrentTask({ phases: updatedPhases });
+                                    updatePhases(updatedPhases);
                                     setNewPhaseName('');
                                     setIsAddingPhase(false);
                                   }
@@ -1487,7 +2586,7 @@ export default function App() {
                                       ...taskPhases,
                                       { id: 'phase-' + Date.now(), name: newPhaseName.trim(), subtasks: [] }
                                     ];
-                                    updateCurrentTask({ phases: updatedPhases });
+                                    updatePhases(updatedPhases);
                                     setNewPhaseName('');
                                     setIsAddingPhase(false);
                                   }
@@ -1528,7 +2627,7 @@ export default function App() {
                                       onClick={() => {
                                         if (confirm(`Remove phase "${phase.name}"?`)) {
                                           const updatedPhases = taskPhases.filter((_, idx) => idx !== pIdx);
-                                          updateCurrentTask({ phases: updatedPhases });
+                                          updatePhases(updatedPhases);
                                         }
                                       }}
                                       className="text-neutral-500 hover:text-red-400 p-1"
@@ -1548,7 +2647,7 @@ export default function App() {
                                             onChange={() => {
                                               const updatedPhases = [...taskPhases];
                                               updatedPhases[pIdx].subtasks[sIdx].done = !st.done;
-                                              updateCurrentTask({ phases: updatedPhases });
+                                              updatePhases(updatedPhases);
                                             }}
                                             className="h-3.5 w-3.5 rounded border-neutral-700 bg-black text-white cursor-pointer"
                                           />
@@ -1561,7 +2660,7 @@ export default function App() {
                                           onClick={() => {
                                             const updatedPhases = [...taskPhases];
                                             updatedPhases[pIdx].subtasks = updatedPhases[pIdx].subtasks.filter((_, idx) => idx !== sIdx);
-                                            updateCurrentTask({ phases: updatedPhases });
+                                            updatePhases(updatedPhases);
                                           }}
                                           className="text-neutral-600 hover:text-red-400 opacity-0 group-hover:opacity-100 transition p-0.5"
                                         >
@@ -1584,7 +2683,7 @@ export default function App() {
                                               title: e.target.value.trim(),
                                               done: false
                                             });
-                                            updateCurrentTask({ phases: updatedPhases });
+                                            updatePhases(updatedPhases);
                                             e.target.value = '';
                                           }
                                         }}
@@ -1604,19 +2703,11 @@ export default function App() {
                           </div>
                         </div>
 
-                        {/* Notes & Markdown Canvas */}
-                        <div className="flex flex-col gap-2 pt-2 border-t border-neutral-800/80">
-                          <label className="text-xs font-bold text-white uppercase tracking-wider">
-                            Scratchpad & Notes
-                          </label>
-                          <textarea 
-                            value={current.description || ''}
-                            onChange={(e) => updateCurrentTask({ description: e.target.value })}
-                            placeholder="Type markdown notes, thoughts, instructions, or meeting context..."
-                            rows={8}
-                            className="w-full bg-neutral-950 text-white placeholder-neutral-600 text-xs sm:text-sm p-4 rounded-xl border border-neutral-800 focus:outline-none focus:border-white leading-relaxed resize-none font-mono"
-                          />
-                        </div>
+                        {/* Obsidian-Style Live Preview Scratchpad & Notes */}
+                        <ObsidianLiveEditor 
+                          value={current.description || ''} 
+                          onChange={(val) => updateCurrentTask({ description: val })} 
+                        />
 
                       </div>
 
@@ -1640,170 +2731,380 @@ export default function App() {
                           </button>
                         </div>
 
-                        {/* Audio Memos in Dock */}
-                        <div className="flex flex-col gap-2.5">
-                          <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
-                            <span>Audio Memos</span>
-                            
-                            <button 
-                              onClick={() => {
-                                if (isRecording) {
-                                  stopRecording();
-                                } else {
-                                  startRecording();
-                                }
-                              }}
-                              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition ${
-                                isRecording 
-                                  ? 'bg-red-500/20 text-red-400 border-red-500/40' 
-                                  : 'bg-neutral-900 text-neutral-300 hover:text-white border-neutral-800'
-                              }`}
-                            >
-                              <Mic size={12} />
-                              <span>{isRecording ? "Stop" : "+ Record"}</span>
-                            </button>
-                          </div>
+                        {/* Normalized taskAudios list */}
+                        {(() => {
+                          const taskAudios = (current.audios && current.audios.length > 0)
+                            ? current.audios
+                            : (current.audioUrl ? [{
+                                id: 'audio-legacy-' + current.id,
+                                name: 'Voice Memo',
+                                url: current.audioUrl,
+                                duration: current.audioDuration || 1,
+                                createdAt: current.createdAt || Date.now()
+                              }] : []);
 
-                          {isRecording && (
-                            <div className="p-2.5 bg-neutral-950 border border-neutral-800 rounded-lg flex items-center justify-between text-xs text-white animate-pulse">
-                              <span>Recording ({recordingSeconds}s)...</span>
-                              <button 
-                                onClick={() => {
-                                  stopRecording();
-                                  setTimeout(() => {
-                                    if (audioDraft) {
-                                      updateCurrentTask({
-                                        audioUrl: audioDraft.url,
-                                        audioDuration: audioDraft.duration
-                                      });
-                                    }
-                                  }, 300);
-                                }} 
-                                className="text-xs bg-white text-black px-2 py-0.5 rounded font-bold"
-                              >
-                                Save
-                              </button>
-                            </div>
-                          )}
+                          return (
+                            <>
+                              {/* Audio Memos in Dock (Multi-Audio Support with Unlink vs Delete) */}
+                              <div className="flex flex-col gap-2.5">
+                                <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
+                                  <span>Audio Memos ({taskAudios.length})</span>
+                                  
+                                  <div className="flex items-center gap-1.5">
+                                    {/* Upload Audio File(s) */}
+                                    <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
+                                      + Upload
+                                      <input 
+                                        type="file" 
+                                        accept="audio/*" 
+                                        multiple
+                                        className="hidden"
+                                        onChange={async (e) => {
+                                          const fileList = e.target.files;
+                                          if (fileList && fileList.length > 0) {
+                                            const parsed = await readFilesAsDataURLs(fileList);
+                                            const newItems = parsed.map((f, idx) => ({
+                                              id: 'audio-up-' + Date.now() + '-' + idx,
+                                              name: f.name,
+                                              url: f.url,
+                                              duration: 0,
+                                              createdAt: Date.now()
+                                            }));
+                                            const updatedAudios = [...taskAudios, ...newItems];
+                                            updateCurrentTask({
+                                              audios: updatedAudios,
+                                              audioUrl: updatedAudios[0]?.url || null,
+                                              audioDuration: updatedAudios[0]?.duration || 0
+                                            });
+                                            for (const item of newItems) {
+                                              await registerAssetToVault(item, current.title);
+                                            }
+                                          }
+                                          e.target.value = '';
+                                        }}
+                                      />
+                                    </label>
 
-                          {current.audioUrl ? (
-                            <div className="p-3 bg-neutral-950 border border-neutral-800 rounded-xl flex flex-col gap-2">
-                              <div className="flex items-center justify-between text-xs text-white">
-                                <span className="font-semibold">Voice Memo</span>
-                                <span className="text-neutral-500">({current.audioDuration || 1}s)</span>
-                              </div>
-                              <audio controls src={current.audioUrl} className="w-full h-8" />
-                            </div>
-                          ) : (
-                            <p className="text-[11px] text-neutral-500">No voice note attached.</p>
-                          )}
-                        </div>
-
-                        {/* Documents & PDFs with In-App Viewer */}
-                        <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
-                          <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
-                            <span>Documents & PDFs</span>
-                            <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
-                              + Upload Doc
-                              <input 
-                                type="file" 
-                                accept=".pdf,.doc,.docx,.txt,.svg"
-                                className="hidden"
-                                onChange={(e) => {
-                                  const file = e.target.files?.[0];
-                                  if (file) {
-                                    const reader = new FileReader();
-                                    reader.onload = (ev) => {
-                                      const updatedDocs = [
-                                        ...(current.documents || []),
-                                        {
-                                          id: Date.now().toString(),
-                                          name: file.name,
-                                          size: (file.size / 1024).toFixed(1) + ' KB',
-                                          type: file.type || (file.name.endsWith('.pdf') ? 'application/pdf' : file.name.endsWith('.svg') ? 'image/svg+xml' : 'text/plain'),
-                                          url: ev.target.result
+                                    {/* Record Live Audio */}
+                                    <button 
+                                      onClick={() => {
+                                        if (isRecording) {
+                                          stopRecording();
+                                        } else {
+                                          startRecording();
                                         }
-                                      ];
-                                      updateCurrentTask({ documents: updatedDocs });
-                                    };
-                                    reader.readAsDataURL(file);
-                                  }
-                                  e.target.value = '';
-                                }}
-                              />
-                            </label>
-                          </div>
-
-                          {current.documents && current.documents.length > 0 ? (
-                            <div className="space-y-2">
-                              {current.documents.map((doc, idx) => (
-                                <div 
-                                  key={idx} 
-                                  onClick={() => setViewerDoc(doc)}
-                                  className="p-2.5 bg-neutral-950 border border-neutral-800 hover:border-neutral-700 rounded-lg flex items-center justify-between text-xs cursor-pointer transition group"
-                                >
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    <Paperclip size={13} className="text-neutral-400 shrink-0 group-hover:text-white" />
-                                    <span className="truncate text-white font-medium group-hover:underline">{doc.name}</span>
+                                      }}
+                                      className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition ${
+                                        isRecording 
+                                          ? 'bg-red-500/20 text-red-400 border-red-500/40' 
+                                          : 'bg-neutral-900 text-neutral-300 hover:text-white border-neutral-800'
+                                      }`}
+                                    >
+                                      <Mic size={12} />
+                                      <span>{isRecording ? "Stop" : "+ Record"}</span>
+                                    </button>
                                   </div>
-                                  <span className="text-[10px] text-neutral-500 shrink-0 ml-2">Click to view</span>
                                 </div>
-                              ))}
-                            </div>
-                          ) : (
-                            <p className="text-[11px] text-neutral-500">No documents attached.</p>
-                          )}
-                        </div>
 
-                        {/* Images & Photos in Dock */}
-                        <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
-                          <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
-                            <span>Images & Photos</span>
-                            <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
-                              + Upload Image
-                              <input 
-                                type="file" 
-                                accept="image/*,.svg"
-                                className="hidden"
-                                onChange={(e) => {
-                                  const file = e.target.files?.[0];
-                                  if (file) {
-                                    const reader = new FileReader();
-                                    reader.onload = (ev) => {
-                                      const updatedImages = [
-                                        ...(current.images || []),
-                                        {
-                                          id: Date.now().toString(),
-                                          name: file.name,
-                                          url: ev.target.result
+                                {isRecording && (
+                                  <div className="p-2.5 bg-neutral-950 border border-neutral-800 rounded-lg flex items-center justify-between text-xs text-white animate-pulse">
+                                    <span>Recording ({recordingSeconds}s)...</span>
+                                    <button 
+                                      onClick={() => {
+                                        stopRecording();
+                                        setTimeout(async () => {
+                                          if (audioDraft) {
+                                            const newAudioItem = {
+                                              id: 'audio-rec-' + Date.now(),
+                                              name: `Voice Memo ${taskAudios.length + 1}`,
+                                              url: audioDraft.url,
+                                              duration: audioDraft.duration,
+                                              createdAt: Date.now()
+                                            };
+                                            const updatedAudios = [...taskAudios, newAudioItem];
+                                            updateCurrentTask({
+                                              audios: updatedAudios,
+                                              audioUrl: updatedAudios[0]?.url || null,
+                                              audioDuration: updatedAudios[0]?.duration || 0
+                                            });
+                                            await registerAssetToVault(newAudioItem, current.title);
+                                          }
+                                        }, 300);
+                                      }} 
+                                      className="text-xs bg-white text-black px-2 py-0.5 rounded font-bold"
+                                    >
+                                      Save
+                                    </button>
+                                  </div>
+                                )}
+
+                                {taskAudios.length > 0 ? (
+                                  <div className="space-y-2">
+                                    {taskAudios.map((audio, aIdx) => (
+                                      <div key={audio.id || aIdx} className="p-3 bg-neutral-950 border border-neutral-800 rounded-xl flex flex-col gap-2">
+                                        <div className="flex items-center justify-between text-xs text-white">
+                                          <div className="flex items-center gap-2 truncate">
+                                            <Volume2 size={13} className="text-neutral-400 shrink-0" />
+                                            <span className="font-semibold truncate">{audio.name || `Voice Memo ${aIdx + 1}`}</span>
+                                            {audio.duration > 0 && <span className="text-neutral-500 shrink-0 font-mono">({audio.duration}s)</span>}
+                                          </div>
+                                          
+                                          {/* Unlink vs Delete Buttons */}
+                                          <div className="flex items-center gap-1 shrink-0">
+                                            <button 
+                                              onClick={() => {
+                                                // Unlink from this task (keeps in Vault)
+                                                const updated = taskAudios.filter((_, idx) => idx !== aIdx);
+                                                updateCurrentTask({
+                                                  audios: updated,
+                                                  audioUrl: updated[0]?.url || null,
+                                                  audioDuration: updated[0]?.duration || 0
+                                                });
+                                              }}
+                                              className="p-1 rounded text-neutral-400 hover:text-white hover:bg-neutral-900 transition flex items-center gap-1 text-[11px]"
+                                              title="Unlink from task (keeps in Vault)"
+                                            >
+                                              <Link2Off size={13} />
+                                              <span className="hidden sm:inline">Unlink</span>
+                                            </button>
+                                            <button 
+                                              onClick={async () => {
+                                                // Delete permanently from Vault & all tasks
+                                                if (!confirm(`Delete "${audio.name || 'Voice Memo'}" permanently from Vault and all tasks?`)) return;
+                                                const updated = taskAudios.filter((_, idx) => idx !== aIdx);
+                                                updateCurrentTask({
+                                                  audios: updated,
+                                                  audioUrl: updated[0]?.url || null,
+                                                  audioDuration: updated[0]?.duration || 0
+                                                });
+                                                const aId = audio.id;
+                                                setTasks(prev => prev.map(t => {
+                                                  if (t.id === current.id) return { ...t, audios: updated, audioUrl: updated[0]?.url || null };
+                                                  const filtered = (t.audios || []).filter(a => a.id !== aId && a.url !== audio.url);
+                                                  if (filtered.length !== (t.audios || []).length) {
+                                                    const up = { ...t, audios: filtered, audioUrl: filtered[0]?.url || null };
+                                                    persistTask(up);
+                                                    return up;
+                                                  }
+                                                  return t;
+                                                }));
+                                                if (aId) {
+                                                  await deleteVaultAssetFromDB(aId);
+                                                  setVaultAssets(prev => prev.filter(v => v.id !== aId));
+                                                }
+                                              }}
+                                              className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
+                                              title="Delete permanently from Vault"
+                                            >
+                                              <Trash2 size={13} />
+                                            </button>
+                                          </div>
+                                        </div>
+                                        <audio controls src={audio.url} className="w-full h-8" />
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <p className="text-[11px] text-neutral-500">No audio memos attached.</p>
+                                )}
+                              </div>
+
+                              {/* Documents & PDFs with In-App Studio Viewer & Unlink vs Delete */}
+                              <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
+                                <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
+                                  <span>Documents & PDFs ({current.documents?.length || 0})</span>
+                                  <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
+                                    + Upload Doc
+                                    <input 
+                                      type="file" 
+                                      accept=".pdf,.doc,.docx,.txt,.svg"
+                                      multiple
+                                      className="hidden"
+                                      onChange={async (e) => {
+                                        const fileList = e.target.files;
+                                        if (fileList && fileList.length > 0) {
+                                          const parsedDocs = await readFilesAsDataURLs(fileList);
+                                          const updatedDocs = [
+                                            ...(current.documents || []),
+                                            ...parsedDocs
+                                          ];
+                                          updateCurrentTask({ documents: updatedDocs });
+                                          for (const doc of parsedDocs) {
+                                            await registerAssetToVault(doc, current.title);
+                                          }
                                         }
-                                      ];
-                                      updateCurrentTask({ images: updatedImages });
-                                    };
-                                    reader.readAsDataURL(file);
-                                  }
-                                  e.target.value = '';
-                                }}
-                              />
-                            </label>
-                          </div>
+                                        e.target.value = '';
+                                      }}
+                                    />
+                                  </label>
+                                </div>
 
-                          {current.images && current.images.length > 0 ? (
-                            <div className="grid grid-cols-2 gap-2">
-                              {current.images.map((img, idx) => (
-                                <img 
-                                  key={idx}
-                                  src={img.url}
-                                  alt={img.name}
-                                  onClick={() => setLightboxImageUrl(img.url)}
-                                  className="h-24 w-full object-cover rounded-lg border border-neutral-800 hover:border-neutral-600 cursor-pointer transition"
-                                />
-                              ))}
-                            </div>
-                          ) : (
-                            <p className="text-[11px] text-neutral-500">No images attached.</p>
-                          )}
-                        </div>
+                                {current.documents && current.documents.length > 0 ? (
+                                  <div className="space-y-2">
+                                    {current.documents.map((doc, idx) => (
+                                      <div 
+                                        key={idx} 
+                                        className="p-2.5 bg-neutral-950 border border-neutral-800 hover:border-neutral-700 rounded-lg flex items-center justify-between text-xs transition group"
+                                      >
+                                        <div 
+                                          onClick={() => setStudioItem(doc)}
+                                          className="flex items-center gap-2 min-w-0 cursor-pointer flex-1"
+                                          title="Click to view in Studio"
+                                        >
+                                          <Paperclip size={13} className="text-neutral-400 shrink-0 group-hover:text-white" />
+                                          <span className="truncate text-white font-medium group-hover:underline">{doc.name}</span>
+                                          {doc.size && <span className="text-[10px] text-neutral-500 font-mono shrink-0">({doc.size})</span>}
+                                        </div>
+
+                                        {/* Unlink vs Delete Buttons */}
+                                        <div className="flex items-center gap-1 shrink-0 ml-2">
+                                          <button 
+                                            onClick={() => {
+                                              // Unlink from this task (keeps in Vault)
+                                              const updatedDocs = current.documents.filter((_, dIdx) => dIdx !== idx);
+                                              updateCurrentTask({ documents: updatedDocs });
+                                            }}
+                                            className="p-1 rounded text-neutral-400 hover:text-white hover:bg-neutral-900 transition flex items-center gap-1 text-[11px]"
+                                            title="Unlink from task (keeps in Vault)"
+                                          >
+                                            <Link2Off size={13} />
+                                            <span className="hidden sm:inline">Unlink</span>
+                                          </button>
+                                          <button 
+                                            onClick={async () => {
+                                              // Delete permanently from Vault & all tasks
+                                              if (!confirm(`Delete "${doc.name}" permanently from Vault and all tasks?`)) return;
+                                              const updatedDocs = current.documents.filter((_, dIdx) => dIdx !== idx);
+                                              updateCurrentTask({ documents: updatedDocs });
+                                              const docId = doc.id;
+                                              setTasks(prev => prev.map(t => {
+                                                if (t.id === current.id) return { ...t, documents: updatedDocs };
+                                                const filtered = (t.documents || []).filter(d => (docId ? d.id !== docId : d.name !== doc.name));
+                                                if (filtered.length !== (t.documents || []).length) {
+                                                  const up = { ...t, documents: filtered };
+                                                  persistTask(up);
+                                                  return up;
+                                                }
+                                                return t;
+                                              }));
+                                              if (docId) {
+                                                await deleteVaultAssetFromDB(docId);
+                                                setVaultAssets(prev => prev.filter(v => v.id !== docId));
+                                              }
+                                            }}
+                                            className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
+                                            title="Delete permanently from Vault"
+                                          >
+                                            <Trash2 size={13} />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <p className="text-[11px] text-neutral-500">No documents attached.</p>
+                                )}
+                              </div>
+
+                              {/* Images & Photos in Dock with Studio Viewer & Unlink vs Delete */}
+                              <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
+                                <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
+                                  <span>Images & Photos ({current.images?.length || 0})</span>
+                                  <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
+                                    + Upload Image
+                                    <input 
+                                      type="file" 
+                                      accept="image/*,.svg"
+                                      multiple
+                                      className="hidden"
+                                      onChange={async (e) => {
+                                        const fileList = e.target.files;
+                                        if (fileList && fileList.length > 0) {
+                                          const parsedImages = await readFilesAsDataURLs(fileList);
+                                          const updatedImages = [
+                                            ...(current.images || []),
+                                            ...parsedImages
+                                          ];
+                                          updateCurrentTask({ images: updatedImages });
+                                          for (const img of parsedImages) {
+                                            await registerAssetToVault(img, current.title);
+                                          }
+                                        }
+                                        e.target.value = '';
+                                      }}
+                                    />
+                                  </label>
+                                </div>
+
+                                {current.images && current.images.length > 0 ? (
+                                  <div className="grid grid-cols-2 gap-2">
+                                    {current.images.map((img, idx) => (
+                                      <div key={idx} className="relative group rounded-xl overflow-hidden border border-neutral-800 hover:border-neutral-600 bg-neutral-950">
+                                        <img 
+                                          src={img.url} 
+                                          alt={img.name} 
+                                          onClick={() => setStudioItem({ ...img, type: 'image' })} 
+                                          className="h-28 w-full object-cover cursor-pointer transition group-hover:scale-105 duration-200"
+                                        />
+                                        
+                                        {/* Hover Overlay with Studio View, Unlink, and Delete */}
+                                        <div className="absolute inset-0 bg-black/70 opacity-0 group-hover:opacity-100 transition flex items-center justify-center gap-2 p-1">
+                                          <button
+                                            onClick={() => setStudioItem({ ...img, type: 'image' })}
+                                            className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-white"
+                                            title="View in Studio"
+                                          >
+                                            <Eye size={13} />
+                                          </button>
+                                          <button
+                                            onClick={() => {
+                                              // Unlink from this task (keeps in Vault)
+                                              const updatedImages = current.images.filter((_, iIdx) => iIdx !== idx);
+                                              updateCurrentTask({ images: updatedImages });
+                                            }}
+                                            className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white"
+                                            title="Unlink from task (keeps in Vault)"
+                                          >
+                                            <Link2Off size={13} />
+                                          </button>
+                                          <button
+                                            onClick={async () => {
+                                              // Delete permanently from Vault & all tasks
+                                              if (!confirm(`Delete image permanently from Vault and all tasks?`)) return;
+                                              const updatedImages = current.images.filter((_, iIdx) => iIdx !== idx);
+                                              updateCurrentTask({ images: updatedImages });
+                                              const imgId = img.id;
+                                              setTasks(prev => prev.map(t => {
+                                                if (t.id === current.id) return { ...t, images: updatedImages };
+                                                const filtered = (t.images || []).filter(item => (imgId ? item.id !== imgId : item.url !== img.url));
+                                                if (filtered.length !== (t.images || []).length) {
+                                                  const up = { ...t, images: filtered };
+                                                  persistTask(up);
+                                                  return up;
+                                                }
+                                                return t;
+                                              }));
+                                              if (imgId) {
+                                                await deleteVaultAssetFromDB(imgId);
+                                                setVaultAssets(prev => prev.filter(v => v.id !== imgId));
+                                              }
+                                            }}
+                                            className="p-1.5 rounded-lg bg-red-950/80 hover:bg-red-900 text-red-300"
+                                            title="Delete permanently from Vault"
+                                          >
+                                            <Trash2 size={13} />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <p className="text-[11px] text-neutral-500">No images attached.</p>
+                                )}
+                              </div>
+                            </>
+                          );
+                        })()}
 
                         {/* Video Links in Dock */}
                         <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
@@ -1855,12 +3156,10 @@ export default function App() {
                   );
                 })()
               ) : (
-                <div className={`${isWorkstationSidebarOpen ? "lg:col-span-9" : "lg:col-span-12"} flex flex-col items-center justify-center text-neutral-500 gap-3 border border-dashed border-neutral-800 rounded-xl p-16 text-center`}>
+                <div className="flex-1 min-w-0 flex flex-col items-center justify-center text-neutral-500 gap-3 border border-dashed border-neutral-800 rounded-xl p-16 text-center">
                   <Eye size={36} className="text-neutral-600" />
                   <p className="text-base font-semibold text-white">Select a task from the list</p>
-                  <p className="text-xs text-neutral-400 max-w-sm">
-                    Click any task in the sidebar to open its phased roadmap, scratchpad notes, and reference dock.
-                  </p>
+                  <p className="text-xs text-neutral-400 max-w-sm">Choose any task on the left to review its phases, notes, and references.</p>
                 </div>
               )}
 
@@ -1887,15 +3186,36 @@ export default function App() {
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {/* Voice Memos */}
               <div className="bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-3">
-                <h3 className="font-bold text-white text-base">Voice Memos ({tasks.filter(t => t.audioUrl).length})</h3>
-                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                  {tasks.filter(t => t.audioUrl).map(t => (
-                    <div key={t.id} className="p-3 bg-neutral-950 border border-neutral-800 rounded-lg">
-                      <div className="text-xs font-bold text-white truncate">{t.title}</div>
-                      <audio controls src={t.audioUrl} className="w-full mt-2 h-8" />
+                <h3 className="font-bold text-white text-base">Voice Memos ({allVaultAudios.length})</h3>
+                <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+                  {allVaultAudios.map((a, i) => (
+                    <div key={a.id || i} className="p-3 bg-neutral-950 border border-neutral-800 rounded-lg flex flex-col gap-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <div className="min-w-0 pr-2">
+                          <div className="font-bold text-white truncate">{a.name || 'Voice Memo'}</div>
+                          <div className="text-[10px] text-neutral-500 truncate">{a.sourceTask ? `from ${a.sourceTask}` : 'Vault memo'}</div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            onClick={() => setStudioItem({ ...a, isAudio: true, name: a.name || 'Voice Memo' })}
+                            className="p-1 rounded text-neutral-400 hover:text-white hover:bg-neutral-900 transition"
+                            title="Open in Floating Studio"
+                          >
+                            <ExternalLink size={12} />
+                          </button>
+                          <button
+                            onClick={() => handleDeleteVaultAsset(a, 'audio')}
+                            className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
+                            title="Delete permanently from Vault"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+                      <audio controls src={a.url} className="w-full h-8" />
                     </div>
                   ))}
-                  {tasks.filter(t => t.audioUrl).length === 0 && (
+                  {allVaultAudios.length === 0 && (
                     <div className="text-neutral-500 text-xs py-4 text-center">No voice memos recorded</div>
                   )}
                 </div>
@@ -1903,34 +3223,81 @@ export default function App() {
 
               {/* Documents */}
               <div className="bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-3">
-                <h3 className="font-bold text-white text-base">Documents ({tasks.reduce((acc, t) => acc + (t.documents?.length || 0), 0)})</h3>
-                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                  {tasks.flatMap(t => (t.documents || []).map(d => ({ ...d, taskTitle: t.title }))).map((d, i) => (
-                    <div key={i} className="p-3 bg-neutral-950 border border-neutral-800 rounded-lg flex items-center justify-between">
-                      <div className="min-w-0 pr-2">
-                        <div className="text-xs font-bold text-white truncate">{d.name}</div>
-                        <div className="text-[11px] text-neutral-500 truncate">{d.taskTitle}</div>
+                <h3 className="font-bold text-white text-base">Documents ({allVaultDocs.length})</h3>
+                <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+                  {allVaultDocs.map((d, i) => (
+                    <div key={d.id || i} className="p-3 bg-neutral-950 border border-neutral-800 hover:border-neutral-700 rounded-lg flex items-center justify-between transition group">
+                      <div 
+                        onClick={() => setStudioItem(d)}
+                        className="min-w-0 pr-2 cursor-pointer flex-1"
+                        title="Click to view in Studio"
+                      >
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-white group-hover:underline truncate">
+                          <Paperclip size={13} className="text-neutral-400 shrink-0" />
+                          <span className="truncate">{d.name}</span>
+                        </div>
+                        <div className="text-[11px] text-neutral-500 truncate pl-4.5">
+                          {d.sourceTask || d.taskTitle ? `from ${d.sourceTask || d.taskTitle}` : 'Vault document'} {d.size ? `• ${d.size}` : ''}
+                        </div>
                       </div>
-                      <span className="text-[10px] text-neutral-400">{d.size}</span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button 
+                          onClick={() => setStudioItem(d)}
+                          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition"
+                          title="Open in Floating Studio"
+                        >
+                          <Eye size={12} />
+                        </button>
+                        <button 
+                          onClick={() => handleDeleteVaultAsset(d, 'doc')}
+                          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
+                          title="Delete permanently from Vault"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
                     </div>
                   ))}
-                  {tasks.reduce((acc, t) => acc + (t.documents?.length || 0), 0) === 0 && (
-                    <div className="text-neutral-500 text-xs py-4 text-center">No documents attached</div>
+                  {allVaultDocs.length === 0 && (
+                    <div className="text-neutral-500 text-xs py-4 text-center">No documents in vault</div>
                   )}
                 </div>
               </div>
 
               {/* Images */}
               <div className="bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-3">
-                <h3 className="font-bold text-white text-base">Images ({tasks.reduce((acc, t) => acc + (t.images?.length || 0), 0)})</h3>
-                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                  {tasks.flatMap(t => (t.images || []).map(img => ({ ...img, taskTitle: t.title }))).map((img, i) => (
-                    <div key={i} className="p-3 bg-neutral-950 border border-neutral-800 rounded-lg">
-                      <div className="text-xs font-bold text-white truncate mb-1">{img.name}</div>
-                      <img src={img.url} alt={img.name} className="h-24 w-full object-cover rounded border border-neutral-800" />
-                    </div>
-                  ))}
-                  {tasks.reduce((acc, t) => acc + (t.images?.length || 0), 0) === 0 && (
+                <h3 className="font-bold text-white text-base">Images ({allVaultImages.length})</h3>
+                <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {allVaultImages.map((img, i) => (
+                      <div key={img.id || i} className="p-2 bg-neutral-950 border border-neutral-800 rounded-lg flex flex-col gap-1.5 group">
+                        <div 
+                          className="relative rounded overflow-hidden border border-neutral-800 h-24 cursor-pointer" 
+                          onClick={() => setStudioItem({ ...img, type: 'image' })}
+                          title="Click to view in Studio"
+                        >
+                          <img src={img.url} alt={img.name} className="h-full w-full object-cover group-hover:scale-105 transition duration-200" />
+                          <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex items-center justify-center text-[11px] font-semibold text-white transition">
+                            View Studio
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between text-xs pt-0.5">
+                          <div className="min-w-0 pr-1">
+                            <div className="font-bold text-white truncate text-[11px]">{img.name || 'Image'}</div>
+                            <div className="text-[10px] text-neutral-500 truncate">{img.sourceTask || img.taskTitle ? `from ${img.sourceTask || img.taskTitle}` : 'Vault'}</div>
+                          </div>
+                          <button 
+                            onClick={() => handleDeleteVaultAsset(img, 'image')}
+                            className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition shrink-0"
+                            title="Delete permanently from Vault"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {allVaultImages.length === 0 && (
                     <div className="text-neutral-500 text-xs py-4 text-center">No images uploaded</div>
                   )}
                 </div>
@@ -1959,66 +3326,15 @@ export default function App() {
         </div>
       )}
 
-      {/* ────────────────── IN-APP DOCUMENT VIEWER MODAL ────────────────── */}
-      {viewerDoc && (
-        <div 
-          className="fixed inset-0 bg-black/90 backdrop-blur-sm z-50 flex items-center justify-center p-4 sm:p-6"
-          onClick={() => setViewerDoc(null)}
-        >
-          <div 
-            className="bg-neutral-950 border border-neutral-800 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Viewer Header */}
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-neutral-800 bg-neutral-900/60">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Paperclip size={16} className="text-neutral-400 shrink-0" />
-                <span className="font-bold text-sm text-white truncate">{viewerDoc.name}</span>
-                <span className="text-[10px] bg-neutral-800 px-2 py-0.5 rounded text-neutral-400 font-mono">
-                  {viewerDoc.size || 'In-App Preview'}
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                {viewerDoc.url && (
-                  <a 
-                    href={viewerDoc.url} 
-                    download={viewerDoc.name}
-                    className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white text-xs flex items-center gap-1 transition"
-                  >
-                    <Download size={14} />
-                    <span className="hidden sm:inline">Save</span>
-                  </a>
-                )}
-                <button 
-                  onClick={() => setViewerDoc(null)}
-                  className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-400 hover:text-white transition"
-                >
-                  <X size={16} />
-                </button>
-              </div>
-            </div>
-
-            {/* Viewer Content Area */}
-            <div className="flex-1 p-4 bg-black overflow-auto flex items-center justify-center min-h-[500px]">
-              {viewerDoc.url ? (
-                viewerDoc.name.endsWith('.svg') || viewerDoc.type?.includes('svg') || viewerDoc.type?.includes('image') ? (
-                  <img src={viewerDoc.url} alt={viewerDoc.name} className="max-h-[75vh] max-w-full object-contain rounded-lg" />
-                ) : (
-                  <iframe 
-                    src={viewerDoc.url} 
-                    title={viewerDoc.name}
-                    className="w-full h-[75vh] rounded-xl border border-neutral-800 bg-neutral-900"
-                  />
-                )
-              ) : (
-                <div className="text-center p-8 text-neutral-500 text-sm">
-                  <p>Document preview unavailable for this format.</p>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+      {/* ────────────────── DESKTOP-GRADE DYNAMIC FLOATING STUDIO WINDOW ────────────────── */}
+      {(studioItem || viewerDoc) && (
+        <FloatingStudioWindow 
+          item={studioItem || viewerDoc} 
+          onClose={() => { 
+            setStudioItem(null); 
+            setViewerDoc(null); 
+          }} 
+        />
       )}
 
       {/* ────────────────── VAULT REFERENCE PICKER MODAL ────────────────── */}
@@ -2050,11 +3366,11 @@ export default function App() {
               
               {/* Documents in Vault */}
               <div>
-                <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Documents & PDFs</span>
+                <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Documents & PDFs ({allVaultDocs.length})</span>
                 <div className="space-y-1.5">
-                  {tasks.flatMap(t => (t.documents || []).map(d => ({ ...d, sourceTask: t.title }))).map((doc, idx) => (
+                  {allVaultDocs.map((doc, idx) => (
                     <button
-                      key={idx}
+                      key={doc.id || idx}
                       onClick={() => {
                         if (selectedTaskId) {
                           const current = tasks.find(t => t.id === selectedTaskId);
@@ -2070,15 +3386,15 @@ export default function App() {
                       className="w-full text-left p-2.5 bg-black border border-neutral-800 hover:border-neutral-600 rounded-xl flex items-center justify-between text-xs transition group"
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <Paperclip size={13} className="text-neutral-400 group-hover:text-white" />
+                        <Paperclip size={13} className="text-neutral-400 group-hover:text-white shrink-0" />
                         <span className="font-medium text-white truncate">{doc.name}</span>
-                        <span className="text-[10px] text-neutral-500">from {doc.sourceTask}</span>
+                        {doc.sourceTask && <span className="text-[10px] text-neutral-500 truncate">from {doc.sourceTask}</span>}
                       </div>
-                      <span className="text-[11px] text-indigo-400 font-semibold shrink-0 ml-2">+ Link</span>
+                      <span className="text-[11px] text-indigo-400 font-semibold shrink-0 ml-2 group-hover:underline">+ Link</span>
                     </button>
                   ))}
 
-                  {tasks.reduce((acc, t) => acc + (t.documents?.length || 0), 0) === 0 && (
+                  {allVaultDocs.length === 0 && (
                     <p className="text-[11px] text-neutral-600 pl-1">No documents in vault</p>
                   )}
                 </div>
@@ -2086,11 +3402,11 @@ export default function App() {
 
               {/* Images in Vault */}
               <div className="pt-2 border-t border-neutral-900">
-                <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Images & Photos</span>
+                <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Images & Photos ({allVaultImages.length})</span>
                 <div className="grid grid-cols-3 gap-2">
-                  {tasks.flatMap(t => (t.images || []).map(img => ({ ...img, sourceTask: t.title }))).map((img, idx) => (
+                  {allVaultImages.map((img, idx) => (
                     <div 
-                      key={idx}
+                      key={img.id || idx}
                       onClick={() => {
                         if (selectedTaskId) {
                           const current = tasks.find(t => t.id === selectedTaskId);
@@ -2112,7 +3428,7 @@ export default function App() {
                     </div>
                   ))}
 
-                  {tasks.reduce((acc, t) => acc + (t.images?.length || 0), 0) === 0 && (
+                  {allVaultImages.length === 0 && (
                     <p className="text-[11px] text-neutral-600 pl-1 col-span-3">No images in vault</p>
                   )}
                 </div>
@@ -2120,19 +3436,33 @@ export default function App() {
 
               {/* Audio Memos in Vault */}
               <div className="pt-2 border-t border-neutral-900">
-                <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Voice Memos</span>
+                <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Voice Memos ({allVaultAudios.length})</span>
                 <div className="space-y-1.5">
-                  {tasks.filter(t => t.audioUrl).map((t, idx) => (
+                  {allVaultAudios.map((aud, idx) => (
                     <button
-                      key={idx}
+                      key={aud.id || idx}
                       onClick={() => {
                         if (selectedTaskId) {
                           const current = tasks.find(t => t.id === selectedTaskId);
                           if (current) {
+                            const curAudios = (current.audios && current.audios.length > 0)
+                              ? current.audios
+                              : (current.audioUrl ? [{ id: 'audio-legacy-' + current.id, name: 'Voice Memo', url: current.audioUrl, duration: current.audioDuration || 1, createdAt: current.createdAt || Date.now() }] : []);
+                            const updatedAudios = [
+                              ...curAudios,
+                              {
+                                id: aud.id || ('audio-vault-' + Date.now() + '-' + idx),
+                                name: aud.name || `Memo from ${aud.sourceTask || 'Vault'}`,
+                                url: aud.url,
+                                duration: aud.duration || 1,
+                                createdAt: Date.now()
+                              }
+                            ];
                             const updated = { 
                               ...current, 
-                              audioUrl: t.audioUrl, 
-                              audioDuration: t.audioDuration,
+                              audios: updatedAudios,
+                              audioUrl: updatedAudios[0]?.url || null,
+                              audioDuration: updatedAudios[0]?.duration || 0,
                               lastInteractedAt: Date.now() 
                             };
                             persistTask(updated);
@@ -2144,14 +3474,15 @@ export default function App() {
                       className="w-full text-left p-2.5 bg-black border border-neutral-800 hover:border-neutral-600 rounded-xl flex items-center justify-between text-xs transition group"
                     >
                       <div className="flex items-center gap-2 truncate">
-                        <Mic size={13} className="text-neutral-400 group-hover:text-white" />
-                        <span className="font-medium text-white truncate">{t.title} ({t.audioDuration || 1}s)</span>
+                        <Volume2 size={13} className="text-neutral-400 group-hover:text-white shrink-0" />
+                        <span className="font-medium text-white truncate">{aud.name || 'Voice Memo'} {aud.duration > 0 ? `(${aud.duration}s)` : ''}</span>
+                        {aud.sourceTask && <span className="text-[10px] text-neutral-500 truncate">from {aud.sourceTask}</span>}
                       </div>
-                      <span className="text-[11px] text-indigo-400 font-semibold shrink-0 ml-2">+ Link</span>
+                      <span className="text-[11px] text-indigo-400 font-semibold shrink-0 ml-2 group-hover:underline">+ Link</span>
                     </button>
                   ))}
 
-                  {tasks.filter(t => t.audioUrl).length === 0 && (
+                  {allVaultAudios.length === 0 && (
                     <p className="text-[11px] text-neutral-600 pl-1">No audio recordings in vault</p>
                   )}
                 </div>
