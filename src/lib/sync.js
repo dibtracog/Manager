@@ -376,7 +376,19 @@ export async function syncSingleVaultDelete(asset, user) {
   if (!isSupabaseConfigured || !supabase || !user) return;
   try {
     const assetId = typeof asset === 'string' ? asset : asset?.id;
-    const driveId = typeof asset === 'object' ? asset?.driveFileId : null;
+    let driveId = typeof asset === 'object' ? (asset?.driveFileId || asset?.drive_file_id) : null;
+
+    // If driveId wasn't passed directly, look it up from Supabase before deleting the row
+    if (!driveId && assetId) {
+      const { data } = await supabase
+        .from('manager_vault')
+        .select('drive_file_id')
+        .eq('id', assetId)
+        .maybeSingle();
+      if (data?.drive_file_id) {
+        driveId = data.drive_file_id;
+      }
+    }
 
     if (driveId) {
       const providerToken = await getGoogleProviderToken();

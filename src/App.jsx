@@ -1372,44 +1372,45 @@ export default function App() {
   // Unified Vault asset collections combining persistent vaultAssets with any task references
   const allVaultAudios = useMemo(() => {
     const audioMap = new Map();
-    (vaultAssets || []).filter(v => v.type === 'audio' || v.isAudio || v.duration !== undefined || v.name?.includes('Voice Memo')).forEach(a => {
-      audioMap.set(a.url || a.id, { ...a, category: 'audio', isAudio: true });
+    (vaultAssets || []).filter(v => 
+      v.category === 'audio' || 
+      v.type === 'audio' || 
+      v.type?.includes('audio') || 
+      v.isAudio || 
+      v.duration !== undefined || 
+      v.name?.includes('Voice Memo') || 
+      /\.(mp3|wav|ogg|m4a|weba|aac|flac)$/i.test(v.name || '')
+    ).forEach(a => {
+      audioMap.set(a.id || a.url, { ...a, category: 'audio', isAudio: true });
     });
     tasks.forEach(t => {
       const list = (t.audios && t.audios.length > 0) ? t.audios : (t.audioUrl ? [{ id: t.id + '-audio', name: 'Voice Memo', url: t.audioUrl, duration: t.audioDuration }] : []);
       list.forEach(a => {
-        if (!audioMap.has(a.url || a.id)) {
-          audioMap.set(a.url || a.id, { ...a, category: 'audio', isAudio: true, sourceTask: t.title, taskId: t.id });
+        const key = a.id || a.url;
+        if (!audioMap.has(key)) {
+          audioMap.set(key, { ...a, category: 'audio', isAudio: true, sourceTask: t.title, taskId: t.id });
         }
       });
     });
     return Array.from(audioMap.values());
   }, [vaultAssets, tasks]);
 
-  const allVaultDocs = useMemo(() => {
-    const docMap = new Map();
-    (vaultAssets || []).filter(v => v.type === 'document' || (!v.type && !v.duration && !v.name?.match(/\.(png|jpe?g|webp|gif|svg)$/i) && !v.isAudio)).forEach(d => {
-      docMap.set(d.url || d.id, { ...d, category: 'document' });
-    });
-    tasks.forEach(t => {
-      (t.documents || []).forEach(d => {
-        if (!docMap.has(d.url || d.id)) {
-          docMap.set(d.url || d.id, { ...d, category: 'document', sourceTask: t.title, taskId: t.id });
-        }
-      });
-    });
-    return Array.from(docMap.values());
-  }, [vaultAssets, tasks]);
-
   const allVaultImages = useMemo(() => {
     const imgMap = new Map();
-    (vaultAssets || []).filter(v => v.type === 'image' || v.name?.match(/\.(png|jpe?g|webp|gif|svg)$/i) || v.url?.startsWith('data:image/')).forEach(img => {
-      imgMap.set(img.url || img.id, { ...img, category: 'image' });
+    (vaultAssets || []).filter(v => 
+      v.category === 'image' || 
+      v.type === 'image' || 
+      v.type?.includes('image') || 
+      /\.(png|jpe?g|webp|gif|svg|bmp|ico|tiff)$/i.test(v.name || '') || 
+      v.url?.startsWith('data:image/')
+    ).forEach(img => {
+      imgMap.set(img.id || img.url, { ...img, category: 'image' });
     });
     tasks.forEach(t => {
       (t.images || []).forEach(img => {
-        if (!imgMap.has(img.url || img.id)) {
-          imgMap.set(img.url || img.id, { ...img, category: 'image', sourceTask: t.title, taskId: t.id });
+        const key = img.id || img.url;
+        if (!imgMap.has(key)) {
+          imgMap.set(key, { ...img, category: 'image', sourceTask: t.title, taskId: t.id });
         }
       });
     });
@@ -1418,8 +1419,15 @@ export default function App() {
 
   const allVaultVideos = useMemo(() => {
     const videoMap = new Map();
-    (vaultAssets || []).filter(v => v.type === 'video' || v.isVideo || v.name?.match(/\.(mp4|webm|mov)$/i)).forEach(v => {
-      videoMap.set(v.url || v.id, { ...v, category: 'video', isVideo: true });
+    (vaultAssets || []).filter(v => 
+      v.category === 'video' || 
+      v.type === 'video' || 
+      v.type?.includes('video') || 
+      v.isVideo || 
+      /\.(mp4|mov|avi|mkv)$/i.test(v.name || '') || 
+      (v.name?.endsWith('.webm') && !v.duration && !v.isAudio)
+    ).forEach(v => {
+      videoMap.set(v.id || v.url, { ...v, category: 'video', isVideo: true });
     });
     tasks.forEach(t => {
       if (t.videoLink) {
@@ -1437,12 +1445,34 @@ export default function App() {
         }
       }
       (t.videos || []).forEach(v => {
-        if (!videoMap.has(v.url || v.id)) {
-          videoMap.set(v.url || v.id, { ...v, category: 'video', isVideo: true, sourceTask: t.title, taskId: t.id });
+        const key = v.id || v.url;
+        if (!videoMap.has(key)) {
+          videoMap.set(key, { ...v, category: 'video', isVideo: true, sourceTask: t.title, taskId: t.id });
         }
       });
     });
     return Array.from(videoMap.values());
+  }, [vaultAssets, tasks]);
+
+  const allVaultDocs = useMemo(() => {
+    const docMap = new Map();
+    (vaultAssets || []).filter(v => {
+      const isAudio = v.category === 'audio' || v.type === 'audio' || v.type?.includes('audio') || v.isAudio || v.duration !== undefined || v.name?.includes('Voice Memo') || /\.(mp3|wav|ogg|m4a|weba|aac|flac)$/i.test(v.name || '');
+      const isImage = v.category === 'image' || v.type === 'image' || v.type?.includes('image') || /\.(png|jpe?g|webp|gif|svg|bmp|ico|tiff)$/i.test(v.name || '') || v.url?.startsWith('data:image/');
+      const isVideo = v.category === 'video' || v.type === 'video' || v.type?.includes('video') || v.isVideo || /\.(mp4|mov|avi|mkv)$/i.test(v.name || '');
+      return !isAudio && !isImage && !isVideo;
+    }).forEach(d => {
+      docMap.set(d.id || d.url, { ...d, category: 'document' });
+    });
+    tasks.forEach(t => {
+      (t.documents || []).forEach(d => {
+        const key = d.id || d.url;
+        if (!docMap.has(key)) {
+          docMap.set(key, { ...d, category: 'document', sourceTask: t.title, taskId: t.id });
+        }
+      });
+    });
+    return Array.from(docMap.values());
   }, [vaultAssets, tasks]);
 
   // Unified list of all assets across all 4 categories with linked task metadata
