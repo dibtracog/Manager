@@ -44,7 +44,12 @@ import {
   Filter,
   HardDrive,
   LayoutGrid,
-  ListFilter
+  ListFilter,
+  Cloud,
+  CloudOff,
+  RefreshCw,
+  LogOut,
+  User as UserIcon
 } from 'lucide-react';
 import { 
   getAllTasksFromDB, 
@@ -56,6 +61,22 @@ import {
   deleteVaultAssetFromDB
 } from './db.js';
 import { calculateRelevanceScore, calculateTopFocusCount } from './formula.js';
+import { 
+  isSupabaseConfigured, 
+  signInWithGoogle, 
+  signOut, 
+  getSession, 
+  onAuthStateChange 
+} from './lib/supabase.js';
+import { 
+  syncAllData, 
+  subscribeToCloudChanges, 
+  syncSingleTaskUpsert, 
+  syncSingleTaskDelete, 
+  syncSingleVaultUpsert, 
+  syncSingleVaultDelete 
+} from './lib/sync.js';
+import { GoogleIcon } from './components/GoogleIcon.jsx';
 
 // Asynchronously read multiple desktop files as base64 DataURLs (supports Ctrl+LMB multi-select)
 const readFilesAsDataURLs = async (fileList) => {
@@ -1227,6 +1248,13 @@ export default function App() {
   const imageInputRef = useRef(null);
   const docInputRef = useRef(null);
 
+  // User Authentication & Cloud Sync State
+  const [user, setUser] = useState(null);
+  const [syncStatus, setSyncStatus] = useState('local'); // 'local' | 'syncing' | 'synced' | 'error'
+  const [isAuthMenuOpen, setIsAuthMenuOpen] = useState(false);
+  const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
+  const userRef = useRef(null);
+
   // Load tasks & vault assets on mount from IndexedDB
   useEffect(() => {
     async function loadData() {
@@ -1238,27 +1266,94 @@ export default function App() {
     loadData();
   }, []);
 
+  // Initialize Auth listener and Supabase sync
+  useEffect(() => {
+    getSession().then(session => {
+      if (session?.user) {
+        setUser(session.user);
+        userRef.current = session.user;
+        setSyncStatus('syncing');
+        syncAllData(session.user).then(() => {
+          setSyncStatus('synced');
+        }).catch(err => {
+          console.warn('Initial sync error:', err);
+          setSyncStatus('error');
+        });
+      }
+    });
+
+    const { data: { subscription } } = onAuthStateChange(async (event, session) => {
+      if (session?.user) {
+        const activeUser = session.user;
+        setUser(activeUser);
+        userRef.current = activeUser;
+        setSyncStatus('syncing');
+        try {
+          await syncAllData(activeUser);
+          const freshTasks = await getAllTasksFromDB();
+          setTasks(freshTasks);
+          const freshVault = await getAllVaultAssetsFromDB();
+          setVaultAssets(freshVault);
+          setSyncStatus('synced');
+        } catch (err) {
+          console.warn('Auth state change sync error:', err);
+          setSyncStatus('error');
+        }
+      } else if (event === 'SIGNED_OUT') {
+        setUser(null);
+        userRef.current = null;
+        setSyncStatus('local');
+      }
+    });
+
+    return () => {
+      if (subscription?.unsubscribe) subscription.unsubscribe();
+    };
+  }, []);
+
+  // Realtime updates subscription
+  useEffect(() => {
+    if (!user) return;
+    const sub = subscribeToCloudChanges(user, {
+      onTasksChange: (freshTasks) => setTasks(freshTasks),
+      onVaultChange: (freshVault) => setVaultAssets(freshVault),
+    });
+    return () => {
+      if (sub?.unsubscribe) sub.unsubscribe();
+    };
+  }, [user]);
+
   const persistTask = async (task) => {
     await saveTaskToDB(task);
+    if (userRef.current) {
+      syncSingleTaskUpsert(task, userRef.current);
+    }
   };
 
   const removeTask = async (id) => {
     await deleteTaskFromDB(id);
     setTasks(prev => prev.filter(t => t.id !== id));
     if (selectedTaskId === id) setSelectedTaskId(null);
+    if (userRef.current) {
+      syncSingleTaskDelete(id, userRef.current);
+    }
   };
 
   const registerAssetToVault = async (asset, taskTitle = '') => {
     const vaultItem = {
       ...asset,
       sourceTask: taskTitle || 'Quick Capture',
-      registeredAt: Date.now()
+      registeredAt: Date.now(),
+      updatedAt: Date.now(),
     };
     await saveVaultAssetToDB(vaultItem);
     setVaultAssets(prev => {
       const filtered = prev.filter(v => (v.id ? v.id !== asset.id : v.url !== asset.url));
       return [...filtered, vaultItem];
     });
+    if (userRef.current) {
+      syncSingleVaultUpsert(vaultItem, userRef.current);
+    }
   };
 
   // Helper to determine which tasks currently reference a given asset
@@ -1533,6 +1628,9 @@ export default function App() {
     for (const item of unlinked) {
       if (item.id) {
         await deleteVaultAssetFromDB(item.id);
+        if (userRef.current) {
+          syncSingleVaultDelete(item, userRef.current);
+        }
       }
     }
     const unlinkedIds = new Set(unlinked.map(u => u.id).filter(Boolean));
@@ -1548,6 +1646,9 @@ export default function App() {
     if (targetId) {
       await deleteVaultAssetFromDB(targetId);
       setVaultAssets(prev => prev.filter(v => v.id !== targetId));
+      if (userRef.current) {
+        syncSingleVaultDelete(asset, userRef.current);
+      }
     } else {
       setVaultAssets(prev => prev.filter(v => v.url !== targetUrl));
     }
@@ -2043,8 +2144,31 @@ export default function App() {
       <header className="border-b border-neutral-800 bg-black/90 backdrop-blur sticky top-0 z-50 px-6 py-3">
         <div className="relative max-w-6xl mx-auto flex items-center justify-between min-h-[44px]">
           
-          {/* Left empty container to preserve flex balance */}
-          <div className="w-10"></div>
+          {/* Left Brand container & Sync Status Indicator */}
+          <div className="flex items-center gap-2.5 z-10">
+            <span className="font-extrabold tracking-tight text-white text-base">Manager</span>
+            {user ? (
+              <div 
+                className="hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] font-medium"
+                title="Supabase & Google Drive synced"
+              >
+                {syncStatus === 'syncing' ? (
+                  <RefreshCw size={10} className="animate-spin text-emerald-400" />
+                ) : (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                )}
+                <span>{syncStatus === 'syncing' ? 'Syncing...' : 'Synced'}</span>
+              </div>
+            ) : (
+              <div 
+                className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-400 text-[10px] font-medium"
+                title="Local Offline Mode (IndexedDB persistent)"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-neutral-500"></span>
+                <span>Local</span>
+              </div>
+            )}
+          </div>
 
           {/* Centered Segmented Navigation - Absolutely centered so it NEVER moves */}
           <nav className="absolute left-1/2 -translate-x-1/2 flex items-center gap-1 bg-neutral-950 p-1.5 rounded-xl border border-neutral-800 shadow-sm z-20">
@@ -2097,6 +2221,97 @@ export default function App() {
               >
                 {isDirectoryOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
                 <span className="hidden sm:inline">Directory ({tasks.length})</span>
+              </button>
+            )}
+
+            {/* Cloud Sync & Google Auth Profile */}
+            {user ? (
+              <div className="relative">
+                <button
+                  onClick={() => setIsAuthMenuOpen(!isAuthMenuOpen)}
+                  className="flex items-center gap-2 p-1 pl-2.5 pr-1.5 rounded-xl bg-neutral-950 hover:bg-neutral-900 border border-neutral-800 hover:border-neutral-700 transition text-xs"
+                  title={`Signed in as ${user.email}`}
+                >
+                  <span className="text-neutral-300 font-medium max-w-[100px] truncate hidden md:inline">
+                    {user.user_metadata?.full_name || user.email?.split('@')[0]}
+                  </span>
+                  {user.user_metadata?.avatar_url || user.user_metadata?.picture ? (
+                    <img 
+                      src={user.user_metadata.avatar_url || user.user_metadata.picture} 
+                      alt="Avatar" 
+                      className="w-6 h-6 rounded-lg object-cover border border-neutral-700" 
+                    />
+                  ) : (
+                    <div className="w-6 h-6 rounded-lg bg-neutral-800 flex items-center justify-center text-[11px] font-bold text-white">
+                      {(user.email?.[0] || 'U').toUpperCase()}
+                    </div>
+                  )}
+                </button>
+
+                {isAuthMenuOpen && (
+                  <div className="absolute right-0 mt-2 w-64 bg-neutral-950 border border-neutral-800 rounded-2xl shadow-2xl p-2 z-50 text-xs">
+                    <div className="px-3 py-2 border-b border-neutral-800/80 mb-1">
+                      <div className="font-semibold text-white truncate">{user.user_metadata?.full_name || 'User'}</div>
+                      <div className="text-neutral-400 text-[11px] truncate">{user.email}</div>
+                      <div className="flex items-center gap-1.5 mt-1.5 text-[10px] text-emerald-400">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                        <span>Supabase + Drive Active</span>
+                      </div>
+                    </div>
+
+                    <button
+                      onClick={async () => {
+                        setSyncStatus('syncing');
+                        try {
+                          await syncAllData(user);
+                          const freshTasks = await getAllTasksFromDB();
+                          setTasks(freshTasks);
+                          const freshVault = await getAllVaultAssetsFromDB();
+                          setVaultAssets(freshVault);
+                          setSyncStatus('synced');
+                        } catch (err) {
+                          setSyncStatus('error');
+                        }
+                        setIsAuthMenuOpen(false);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-neutral-900 text-left text-neutral-200 hover:text-white transition"
+                    >
+                      <RefreshCw size={14} className={syncStatus === 'syncing' ? 'animate-spin' : ''} />
+                      <span>Sync Now</span>
+                    </button>
+
+                    <button
+                      onClick={async () => {
+                        await signOut();
+                        setIsAuthMenuOpen(false);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-red-950/40 text-left text-red-400 hover:text-red-300 transition"
+                    >
+                      <LogOut size={14} />
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button
+                onClick={async () => {
+                  if (isSupabaseConfigured) {
+                    try {
+                      await signInWithGoogle();
+                    } catch (err) {
+                      console.error('Sign in error:', err);
+                      alert(err.message);
+                    }
+                  } else {
+                    setIsConfigModalOpen(true);
+                  }
+                }}
+                className="flex items-center gap-2 px-3 py-2 rounded-xl bg-neutral-950 hover:bg-neutral-900 border border-neutral-800 hover:border-neutral-700 text-xs font-semibold text-white transition shadow-sm"
+                title="Sign in with Google to sync across devices"
+              >
+                <GoogleIcon size={14} />
+                <span className="hidden sm:inline">Sign In</span>
               </button>
             )}
 
@@ -3380,6 +3595,9 @@ export default function App() {
                                                 if (aId) {
                                                   await deleteVaultAssetFromDB(aId);
                                                   setVaultAssets(prev => prev.filter(v => v.id !== aId));
+                                                  if (userRef.current) {
+                                                    syncSingleVaultDelete(aId, userRef.current);
+                                                  }
                                                 }
                                               }}
                                               className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
@@ -3479,6 +3697,9 @@ export default function App() {
                                               if (docId) {
                                                 await deleteVaultAssetFromDB(docId);
                                                 setVaultAssets(prev => prev.filter(v => v.id !== docId));
+                                                if (userRef.current) {
+                                                  syncSingleVaultDelete(docId, userRef.current);
+                                                }
                                               }
                                             }}
                                             className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
@@ -3576,6 +3797,9 @@ export default function App() {
                                               if (imgId) {
                                                 await deleteVaultAssetFromDB(imgId);
                                                 setVaultAssets(prev => prev.filter(v => v.id !== imgId));
+                                                if (userRef.current) {
+                                                  syncSingleVaultDelete(imgId, userRef.current);
+                                                }
                                               }
                                             }}
                                             className="p-1.5 rounded-lg bg-red-950/80 hover:bg-red-900 text-red-300"
@@ -4246,6 +4470,70 @@ export default function App() {
               {tasks.length === 0 && (
                 <p className="text-center text-xs text-neutral-500 py-6">No tasks available</p>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ────────────────── CLOUD SETUP & SYNC INFO MODAL ────────────────── */}
+      {isConfigModalOpen && (
+        <div 
+          className="fixed inset-0 bg-black/85 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+          onClick={() => setIsConfigModalOpen(false)}
+        >
+          <div 
+            className="bg-neutral-950 border border-neutral-800 rounded-2xl w-full max-w-lg flex flex-col overflow-hidden shadow-2xl p-6 gap-5"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-xl bg-neutral-900 border border-neutral-800 text-white">
+                  <Cloud size={20} />
+                </div>
+                <div>
+                  <h3 className="font-bold text-white text-base">Cloud Sync & Backup Ready</h3>
+                  <p className="text-xs text-neutral-400 mt-0.5">Zero-cost multi-device sync for laptop & phone</p>
+                </div>
+              </div>
+              <button 
+                onClick={() => setIsConfigModalOpen(false)}
+                className="p-1.5 text-neutral-400 hover:text-white rounded-lg hover:bg-neutral-900 transition"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 text-xs text-neutral-300 leading-relaxed">
+              <div className="p-3 bg-neutral-900/60 border border-neutral-800/80 rounded-xl flex items-start gap-2.5">
+                <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center shrink-0 text-[11px]">✓</span>
+                <div>
+                  <span className="font-semibold text-white">Offline Mode Active: </span>
+                  Your tasks, checklists, and vault items are securely saved locally in browser IndexedDB right now.
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <p className="font-semibold text-white text-xs">To activate Google Sign-In & cross-device sync:</p>
+                <ol className="list-decimal pl-4 space-y-1.5 text-neutral-400">
+                  <li>Deploy repository to <strong className="text-neutral-200">Vercel</strong> (or create <code className="text-neutral-200 bg-neutral-900 px-1 py-0.5 rounded">.env</code> locally).</li>
+                  <li>In your Supabase project SQL Editor, run <code className="text-neutral-200 bg-neutral-900 px-1 py-0.5 rounded">supabase-schema.sql</code>.</li>
+                  <li>Set <code className="text-neutral-200 bg-neutral-900 px-1 py-0.5 rounded">VITE_SUPABASE_URL</code> and <code className="text-neutral-200 bg-neutral-900 px-1 py-0.5 rounded">VITE_SUPABASE_ANON_KEY</code>.</li>
+                </ol>
+              </div>
+
+              <div className="p-3 bg-neutral-900/40 border border-neutral-800 rounded-xl text-neutral-400 text-[11px]">
+                <strong className="text-neutral-200">Bring-Your-Own-Storage (Path A): </strong>
+                Large media files (PDFs, voice memos, photos) are stored privately in your personal Google Drive AppData (15 GB free tier) without consuming Supabase limits.
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                onClick={() => setIsConfigModalOpen(false)}
+                className="px-4 py-2 bg-white text-black hover:bg-neutral-200 font-bold text-xs rounded-xl transition shadow"
+              >
+                Got it
+              </button>
             </div>
           </div>
         </div>

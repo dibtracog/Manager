@@ -1,0 +1,160 @@
+/**
+ * Google Drive AppData Storage Engine
+ * Stores large media files (PDFs, voice recordings, images, videos) directly
+ * in the user's Google Drive AppData hidden folder (15 GB free tier, zero hosting cost).
+ */
+
+const DRIVE_UPLOAD_URL = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
+const DRIVE_FILES_URL = 'https://www.googleapis.com/drive/v3/files';
+
+/**
+ * Converts a base64 DataURL to a Blob.
+ */
+export function dataUrlToBlob(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  if (!dataUrl.startsWith('data:')) {
+    // If it's already an object URL or raw URL, return null
+    return null;
+  }
+  try {
+    const parts = dataUrl.split(',');
+    const mimeMatch = parts[0].match(/:(.*?);/);
+    const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+    const bstr = atob(parts[1]);
+    let n = bstr.length;
+    const u8arr = new Uint8Array(n);
+    while (n--) {
+      u8arr[n] = bstr.charCodeAt(n);
+    }
+    return new Blob([u8arr], { type: mime });
+  } catch (err) {
+    console.error('Failed to convert dataURL to Blob:', err);
+    return null;
+  }
+}
+
+/**
+ * Converts a Blob to a base64 DataURL for persistent IndexedDB storage.
+ */
+export function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    if (!blob) return resolve('');
+    const reader = new FileReader();
+    reader.onload = (e) => resolve(e.target.result);
+    reader.onerror = (e) => reject(e);
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Uploads a file (Blob or DataURL) to the user's Google Drive AppData folder.
+ * @param {Object} params
+ * @param {Blob|string} params.content - Blob or base64 DataURL
+ * @param {string} params.name - File name
+ * @param {string} params.mimeType - MIME type
+ * @param {string} params.providerToken - Google OAuth Access Token
+ * @returns {Promise<{ fileId: string, name: string }>}
+ */
+export async function uploadToDriveAppData({ content, name, mimeType, providerToken }) {
+  if (!providerToken) {
+    throw new Error('Google OAuth access token is required for Drive upload.');
+  }
+
+  let blob = content instanceof Blob ? content : dataUrlToBlob(content);
+  if (!blob) {
+    throw new Error('Invalid content provided for Google Drive upload.');
+  }
+
+  const fileMime = mimeType || blob.type || 'application/octet-stream';
+  const metadata = {
+    name: name || `manager-file-${Date.now()}`,
+    parents: ['appDataFolder'],
+    mimeType: fileMime,
+  };
+
+  const boundary = '-------314159265358979323846';
+  const delimiter = `\r\n--${boundary}\r\n`;
+  const closeDelimiter = `\r\n--${boundary}--`;
+
+  const metadataPart = `${delimiter}Content-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}`;
+  const mediaHeader = `${delimiter}Content-Type: ${fileMime}\r\n\r\n`;
+
+  const blobArrayBuffer = await blob.arrayBuffer();
+
+  // Combine metadata and media bytes
+  const multipartBlob = new Blob([
+    metadataPart,
+    mediaHeader,
+    blobArrayBuffer,
+    closeDelimiter
+  ], { type: `multipart/related; boundary=${boundary}` });
+
+  const response = await fetch(DRIVE_UPLOAD_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${providerToken}`,
+    },
+    body: multipartBlob,
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Google Drive upload failed (${response.status}): ${errorText}`);
+  }
+
+  const result = await response.json();
+  return {
+    fileId: result.id,
+    name: result.name,
+  };
+}
+
+/**
+ * Downloads a file from Google Drive AppData folder as a Blob.
+ * @param {string} fileId - Google Drive File ID
+ * @param {string} providerToken - Google OAuth Access Token
+ * @returns {Promise<Blob>}
+ */
+export async function downloadFromDriveAppData(fileId, providerToken) {
+  if (!providerToken) {
+    throw new Error('Google OAuth access token is required for Drive download.');
+  }
+
+  const response = await fetch(`${DRIVE_FILES_URL}/${fileId}?alt=media`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${providerToken}`,
+    },
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Google Drive download failed (${response.status}): ${errorText}`);
+  }
+
+  return await response.blob();
+}
+
+/**
+ * Deletes a file from Google Drive AppData folder.
+ * @param {string} fileId - Google Drive File ID
+ * @param {string} providerToken - Google OAuth Access Token
+ */
+export async function deleteFromDriveAppData(fileId, providerToken) {
+  if (!providerToken || !fileId) return;
+
+  try {
+    const response = await fetch(`${DRIVE_FILES_URL}/${fileId}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${providerToken}`,
+      },
+    });
+
+    if (!response.ok && response.status !== 404) {
+      console.warn(`Drive file deletion returned status ${response.status}`);
+    }
+  } catch (err) {
+    console.error('Failed to delete file from Google Drive:', err);
+  }
+}
