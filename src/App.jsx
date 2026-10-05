@@ -11,6 +11,7 @@ import {
   Download, 
   Upload, 
   Trash2,
+  Check,
   Search,
   Hash,
   X,
@@ -702,12 +703,83 @@ function ObsidianLiveEditor({ value, onChange }) {
   );
 }
 
+// Dynamic In-App Delete Confirmation Button (tick / confirm? on second click, zero browser popups)
+function ConfirmDeleteButton({ 
+  onConfirm, 
+  title = "Delete", 
+  confirmTitle = "Click tick to confirm deletion",
+  className = "p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition",
+  confirmClassName = "p-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white transition animate-pulse shadow-md shadow-red-950",
+  iconSize = 13,
+  showText = false,
+  confirmText = "Confirm?",
+  defaultText = "Delete",
+  timeoutMs = 4000,
+  children
+}) {
+  const [isConfirming, setIsConfirming] = useState(false);
+  const timerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleClick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (isConfirming) {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      setIsConfirming(false);
+      onConfirm();
+    } else {
+      setIsConfirming(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        setIsConfirming(false);
+      }, timeoutMs);
+    }
+  };
+
+  return (
+    <button
+      onClick={handleClick}
+      title={isConfirming ? confirmTitle : title}
+      className={isConfirming ? confirmClassName : className}
+    >
+      {isConfirming ? (
+        showText || children ? (
+          <span className="flex items-center gap-1.5 font-bold text-xs">
+            <Check size={iconSize} className="stroke-[3]" />
+            <span>{confirmText}</span>
+          </span>
+        ) : (
+          <Check size={iconSize} className="stroke-[3]" />
+        )
+      ) : children ? (
+        children
+      ) : showText ? (
+        <span className="flex items-center gap-1.5 font-medium text-xs">
+          <Trash2 size={iconSize} />
+          <span>{defaultText}</span>
+        </span>
+      ) : (
+        <Trash2 size={iconSize} />
+      )}
+    </button>
+  );
+}
+
 // Desktop-Grade Dynamic Floating Studio Window (Movable, Resizable, Fullscreen, Native Blob URL for large PDFs)
 function FloatingStudioWindow({ item, onClose }) {
   const [pos, setPos] = useState({ x: 80, y: 50 });
   const [size, setSize] = useState({ width: 880, height: 600 });
   const [isMaximized, setIsMaximized] = useState(false);
   const [blobUrl, setBlobUrl] = useState(null);
+  const [isInteracting, setIsInteracting] = useState(null); // 'drag' | 'resize' | null
+  const rafRef = useRef(null);
 
   useEffect(() => {
     if (item?.url) {
@@ -732,11 +804,13 @@ function FloatingStudioWindow({ item, onClose }) {
     });
   }, []);
 
-  // Draggable Titlebar
+  // Draggable Titlebar (with requestAnimationFrame and pointer event isolation)
   const handleMouseDownDrag = (e) => {
     if (isMaximized) return;
     if (e.target.closest('button') || e.target.closest('a')) return;
     e.preventDefault();
+    setIsInteracting('drag');
+
     const startX = e.clientX;
     const startY = e.clientY;
     const startPosX = pos.x;
@@ -745,26 +819,33 @@ function FloatingStudioWindow({ item, onClose }) {
     const handleMouseMove = (moveEvent) => {
       const dx = moveEvent.clientX - startX;
       const dy = moveEvent.clientY - startY;
-      setPos({
-        x: Math.max(10, Math.min(window.innerWidth - 120, startPosX + dx)),
-        y: Math.max(10, Math.min(window.innerHeight - 80, startPosY + dy))
+      const nextX = Math.max(10, Math.min(window.innerWidth - 120, startPosX + dx));
+      const nextY = Math.max(10, Math.min(window.innerHeight - 80, startPosY + dy));
+      
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      rafRef.current = requestAnimationFrame(() => {
+        setPos({ x: nextX, y: nextY });
       });
     };
 
     const handleMouseUp = () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      setIsInteracting(null);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
 
-    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mousemove', handleMouseMove, { passive: true });
     window.addEventListener('mouseup', handleMouseUp);
   };
 
-  // Resizable Corner
-  const handleMouseDownResize = (e) => {
+  // Resizable Corner & Edges (Fluid 60fps with requestAnimationFrame and iframe pointer shields)
+  const handleMouseDownResize = (e, direction = 'both') => {
     if (isMaximized) return;
     e.preventDefault();
     e.stopPropagation();
+    setIsInteracting('resize');
+
     const startX = e.clientX;
     const startY = e.clientY;
     const startW = size.width;
@@ -773,18 +854,28 @@ function FloatingStudioWindow({ item, onClose }) {
     const handleMouseMove = (moveEvent) => {
       const dx = moveEvent.clientX - startX;
       const dy = moveEvent.clientY - startY;
-      setSize({
-        width: Math.max(380, Math.min(window.innerWidth - pos.x - 20, startW + dx)),
-        height: Math.max(260, Math.min(window.innerHeight - pos.y - 20, startH + dy))
+      
+      const nextW = (direction === 'vertical') 
+        ? startW 
+        : Math.max(380, Math.min(window.innerWidth - pos.x - 20, startW + dx));
+      const nextH = (direction === 'horizontal') 
+        ? startH 
+        : Math.max(260, Math.min(window.innerHeight - pos.y - 20, startH + dy));
+
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      rafRef.current = requestAnimationFrame(() => {
+        setSize({ width: nextW, height: nextH });
       });
     };
 
     const handleMouseUp = () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      setIsInteracting(null);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
 
-    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mousemove', handleMouseMove, { passive: true });
     window.addEventListener('mouseup', handleMouseUp);
   };
 
@@ -798,139 +889,167 @@ function FloatingStudioWindow({ item, onClose }) {
   const isAudio = item.type?.includes('audio') || /\.(mp3|wav|ogg|m4a|weba)$/i.test(item.name || '') || item.isAudio;
 
   return (
-    <div 
-      className={`fixed z-50 flex flex-col bg-neutral-950 border border-neutral-700/80 rounded-2xl shadow-2xl overflow-hidden backdrop-blur-xl ${
-        isMaximized ? 'inset-3 w-auto h-auto' : ''
-      }`}
-      style={!isMaximized ? { left: `${pos.x}px`, top: `${pos.y}px`, width: `${size.width}px`, height: `${size.height}px` } : {}}
-    >
-      {/* Dynamic Draggable Header */}
+    <>
+      {/* Fullscreen Transparent Shield during Drag / Resize so iframes/PDFs cannot intercept mouse events */}
+      {isInteracting && (
+        <div 
+          className={`fixed inset-0 z-[60] select-none ${
+            isInteracting === 'drag' ? 'cursor-move' : 'cursor-se-resize'
+          }`} 
+        />
+      )}
+
       <div 
-        onMouseDown={handleMouseDownDrag}
-        className="flex items-center justify-between px-4 py-3 bg-neutral-900 border-b border-neutral-800 cursor-move select-none shrink-0"
+        className={`fixed z-50 flex flex-col bg-neutral-950 border border-neutral-700/80 rounded-2xl shadow-2xl overflow-hidden backdrop-blur-xl ${
+          isMaximized ? 'inset-3 w-auto h-auto' : ''
+        }`}
+        style={!isMaximized ? { left: `${pos.x}px`, top: `${pos.y}px`, width: `${size.width}px`, height: `${size.height}px` } : {}}
       >
-        <div className="flex items-center gap-2.5 min-w-0 pr-3">
-          <Move size={14} className="text-neutral-500 shrink-0" />
-          <Paperclip size={15} className="text-neutral-400 shrink-0" />
-          <span className="font-bold text-xs sm:text-sm text-white truncate max-w-xs sm:max-w-md">
-            {item.name || 'Document Studio'}
-          </span>
-          {item.size && (
-            <span className="text-[10px] bg-neutral-800 text-neutral-400 px-2 py-0.5 rounded font-mono shrink-0 hidden sm:inline">
-              {item.size}
+        {/* Dynamic Draggable Header */}
+        <div 
+          onMouseDown={handleMouseDownDrag}
+          className="flex items-center justify-between px-4 py-3 bg-neutral-900 border-b border-neutral-800 cursor-move select-none shrink-0"
+        >
+          <div className="flex items-center gap-2.5 min-w-0 pr-3">
+            <Move size={14} className="text-neutral-500 shrink-0" />
+            <Paperclip size={15} className="text-neutral-400 shrink-0" />
+            <span className="font-bold text-xs sm:text-sm text-white truncate max-w-xs sm:max-w-md">
+              {item.name || 'Document Studio'}
             </span>
-          )}
-        </div>
+            {item.size && (
+              <span className="text-[10px] bg-neutral-800 text-neutral-400 px-2 py-0.5 rounded font-mono shrink-0 hidden sm:inline">
+                {item.size}
+              </span>
+            )}
+          </div>
 
-        {/* Window Controls */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          {activeUrl && (
+          {/* Window Controls */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {activeUrl && (
+              <button
+                onClick={() => window.open(activeUrl, '_blank')}
+                title="Open in Native Browser Tab"
+                className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition flex items-center gap-1 text-xs"
+              >
+                <ExternalLink size={13} />
+                <span className="hidden md:inline text-[11px]">New Tab</span>
+              </button>
+            )}
+
+            {activeUrl && (
+              <a
+                href={activeUrl}
+                download={item.name || 'download'}
+                title="Download File"
+                className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition flex items-center gap-1 text-xs"
+              >
+                <Download size={13} />
+              </a>
+            )}
+
             <button
-              onClick={() => window.open(activeUrl, '_blank')}
-              title="Open in Native Browser Tab"
-              className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition flex items-center gap-1 text-xs"
+              onClick={() => setIsMaximized(!isMaximized)}
+              title={isMaximized ? "Restore Window" : "Maximize Window"}
+              className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition"
             >
-              <ExternalLink size={13} />
-              <span className="hidden md:inline text-[11px]">New Tab</span>
+              {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             </button>
-          )}
 
-          {activeUrl && (
-            <a
-              href={activeUrl}
-              download={item.name || 'download'}
-              title="Download File"
-              className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition flex items-center gap-1 text-xs"
+            <button
+              onClick={onClose}
+              title="Close Window"
+              className="p-1.5 rounded-lg bg-neutral-800 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 transition"
             >
-              <Download size={13} />
-            </a>
-          )}
-
-          <button
-            onClick={() => setIsMaximized(!isMaximized)}
-            title={isMaximized ? "Restore Window" : "Maximize Window"}
-            className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition"
-          >
-            {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-          </button>
-
-          <button
-            onClick={onClose}
-            title="Close Window"
-            className="p-1.5 rounded-lg bg-neutral-800 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 transition"
-          >
-            <X size={14} />
-          </button>
+              <X size={14} />
+            </button>
+          </div>
         </div>
-      </div>
 
-      {/* Window Content Canvas */}
-      <div className="flex-1 bg-black p-3 overflow-hidden flex items-center justify-center relative">
-        {isPdf ? (
-          <object 
-            data={activeUrl} 
-            type="application/pdf" 
-            className="w-full h-full rounded-xl bg-neutral-900 border border-neutral-800"
-          >
+        {/* Window Content Canvas - Protected with pointer-events-none during dragging or resizing */}
+        <div className={`flex-1 bg-black p-3 overflow-hidden flex items-center justify-center relative ${
+          isInteracting ? 'pointer-events-none select-none' : ''
+        }`}>
+          {isPdf ? (
+            <object 
+              data={activeUrl} 
+              type="application/pdf" 
+              className="w-full h-full rounded-xl bg-neutral-900 border border-neutral-800"
+            >
+              <iframe 
+                src={activeUrl} 
+                title={item.name} 
+                className="w-full h-full rounded-xl border-0 bg-neutral-900" 
+              />
+              <div className="text-center p-6 text-neutral-400 text-xs">
+                <p>Previewing large PDF document.</p>
+                <a 
+                  href={activeUrl} 
+                  target="_blank" 
+                  rel="noreferrer" 
+                  className="mt-2 inline-flex items-center gap-1 text-white underline font-semibold"
+                >
+                  <ExternalLink size={12} /> Open in browser tab
+                </a>
+              </div>
+            </object>
+          ) : isImage ? (
+            <div className="w-full h-full flex items-center justify-center overflow-auto p-2">
+              <img 
+                src={activeUrl} 
+                alt={item.name} 
+                className="max-w-full max-h-full object-contain rounded-lg shadow-2xl" 
+              />
+            </div>
+          ) : isVideo ? (
+            <div className="w-full h-full flex items-center justify-center p-2">
+              <video 
+                controls 
+                src={activeUrl} 
+                className="max-w-full max-h-full rounded-xl border border-neutral-800 shadow-2xl" 
+              />
+            </div>
+          ) : isAudio ? (
+            <div className="flex flex-col items-center justify-center gap-4 p-8 text-center">
+              <Volume2 size={48} className="text-white" />
+              <h4 className="text-base font-bold text-white">{item.name || 'Audio Memo'}</h4>
+              <audio controls src={activeUrl} className="w-full max-w-md h-10" />
+            </div>
+          ) : (
             <iframe 
               src={activeUrl} 
               title={item.name} 
-              className="w-full h-full rounded-xl border-0 bg-neutral-900" 
+              className="w-full h-full rounded-xl border border-neutral-800 bg-neutral-950" 
             />
-            <div className="text-center p-6 text-neutral-400 text-xs">
-              <p>Previewing large PDF document.</p>
-              <a 
-                href={activeUrl} 
-                target="_blank" 
-                rel="noreferrer" 
-                className="mt-2 inline-flex items-center gap-1 text-white underline font-semibold"
-              >
-                <ExternalLink size={12} /> Open in browser tab
-              </a>
+          )}
+        </div>
+
+        {/* Resizing Edge & Corner Handles */}
+        {!isMaximized && (
+          <>
+            {/* Right Edge Handle */}
+            <div 
+              onMouseDown={(e) => handleMouseDownResize(e, 'horizontal')}
+              className="absolute top-12 bottom-6 right-0 w-2 cursor-e-resize hover:bg-white/20 transition select-none"
+              title="Drag right to resize"
+            />
+            {/* Bottom Edge Handle */}
+            <div 
+              onMouseDown={(e) => handleMouseDownResize(e, 'vertical')}
+              className="absolute bottom-0 left-4 right-6 h-2 cursor-s-resize hover:bg-white/20 transition select-none"
+              title="Drag bottom to resize"
+            />
+            {/* Corner Handle */}
+            <div 
+              onMouseDown={(e) => handleMouseDownResize(e, 'both')}
+              className="absolute bottom-1 right-1 p-2 text-neutral-500 hover:text-white cursor-se-resize select-none transition group"
+              title="Drag corner to resize window"
+            >
+              <GripVertical size={16} className="rotate-45 group-hover:scale-110 transition-transform" />
             </div>
-          </object>
-        ) : isImage ? (
-          <div className="w-full h-full flex items-center justify-center overflow-auto p-2">
-            <img 
-              src={activeUrl} 
-              alt={item.name} 
-              className="max-w-full max-h-full object-contain rounded-lg shadow-2xl" 
-            />
-          </div>
-        ) : isVideo ? (
-          <div className="w-full h-full flex items-center justify-center p-2">
-            <video 
-              controls 
-              src={activeUrl} 
-              className="max-w-full max-h-full rounded-xl border border-neutral-800 shadow-2xl" 
-            />
-          </div>
-        ) : isAudio ? (
-          <div className="flex flex-col items-center justify-center gap-4 p-8 text-center">
-            <Volume2 size={48} className="text-white" />
-            <h4 className="text-base font-bold text-white">{item.name || 'Audio Memo'}</h4>
-            <audio controls src={activeUrl} className="w-full max-w-md h-10" />
-          </div>
-        ) : (
-          <iframe 
-            src={activeUrl} 
-            title={item.name} 
-            className="w-full h-full rounded-xl border border-neutral-800 bg-neutral-950" 
-          />
+          </>
         )}
       </div>
-
-      {/* Resizing Handle (Bottom-Right Corner) */}
-      {!isMaximized && (
-        <div 
-          onMouseDown={handleMouseDownResize}
-          className="absolute bottom-1 right-1 p-1 text-neutral-600 hover:text-white cursor-se-resize select-none transition"
-          title="Drag to resize window"
-        >
-          <GripVertical size={14} className="rotate-45" />
-        </div>
-      )}
-    </div>
+    </>
   );
 }
 
@@ -1049,13 +1168,14 @@ function VaultAssetCard({ item, onPreview, onDelete, onLinkToTask, onJumpToTask 
           </button>
         </div>
 
-        <button
-          onClick={onDelete}
-          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
+        <ConfirmDeleteButton
+          onConfirm={onDelete}
           title="Delete permanently from Vault"
-        >
-          <Trash2 size={12} />
-        </button>
+          confirmTitle="Click tick to confirm deletion"
+          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
+          confirmClassName="p-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white transition animate-pulse shadow-md shadow-red-950"
+          iconSize={12}
+        />
       </div>
 
     </div>
@@ -1151,13 +1271,14 @@ function VaultAssetRow({ item, onPreview, onDelete, onLinkToTask, onJumpToTask }
           <Link size={11} />
           <span className="hidden sm:inline">Link</span>
         </button>
-        <button
-          onClick={onDelete}
-          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
+        <ConfirmDeleteButton
+          onConfirm={onDelete}
           title="Delete from Vault"
-        >
-          <Trash2 size={13} />
-        </button>
+          confirmTitle="Click tick to confirm deletion"
+          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
+          confirmClassName="p-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white transition animate-pulse shadow-md shadow-red-950"
+          iconSize={13}
+        />
       </div>
 
     </div>
@@ -1650,10 +1771,8 @@ export default function App() {
   const handlePurgeUnlinkedAssets = async () => {
     const unlinked = allVaultUnified.filter(i => i.isUnlinked);
     if (unlinked.length === 0) {
-      alert("No unlinked assets found in the Vault.");
       return;
     }
-    if (!confirm(`Permanently remove all ${unlinked.length} unlinked asset(s) from the Vault to reclaim storage?`)) return;
 
     for (const item of unlinked) {
       if (item.id) {
@@ -1670,7 +1789,6 @@ export default function App() {
 
   // Permanent Delete asset from Vault & any task referencing it
   const handleDeleteVaultAsset = async (asset, category = 'any') => {
-    if (!confirm(`Permanently delete "${asset.name || 'this item'}" from Vault and all tasks?`)) return;
     const targetId = asset.id;
     const targetUrl = asset.url;
     if (targetId) {
@@ -2176,14 +2294,13 @@ export default function App() {
           
           {/* Left Brand container & Sync Status Indicator */}
           <div className="flex items-center gap-2.5 z-10">
-            <span className="font-extrabold tracking-tight text-white text-base">Manager</span>
             {user ? (
               <div 
-                className="hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] font-medium"
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[11px] font-medium"
                 title="Supabase & Google Drive synced"
               >
                 {syncStatus === 'syncing' ? (
-                  <RefreshCw size={10} className="animate-spin text-emerald-400" />
+                  <RefreshCw size={11} className="animate-spin text-emerald-400" />
                 ) : (
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
                 )}
@@ -2191,7 +2308,7 @@ export default function App() {
               </div>
             ) : (
               <div 
-                className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-400 text-[10px] font-medium"
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-400 text-[11px] font-medium"
                 title="Local Offline Mode (IndexedDB persistent)"
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-neutral-500"></span>
@@ -2415,22 +2532,27 @@ export default function App() {
                     />
                   </label>
 
-                  <button 
-                    onClick={async () => {
-                      if (confirm('Clear all tasks? This cannot be undone.')) {
-                        await clearAllTasksInDB();
-                        setTasks([]);
-                        setIsSettingsOpen(false);
-                      }
+                  <ConfirmDeleteButton
+                    onConfirm={async () => {
+                      await clearAllTasksInDB();
+                      setTasks([]);
+                      setIsSettingsOpen(false);
                     }}
+                    title="Clear All Data"
+                    confirmTitle="Click tick to confirm clear all data"
+                    confirmText="Confirm Clear All?"
                     className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-red-950/40 text-left text-red-400 hover:text-red-300 transition"
+                    confirmClassName="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-red-600 text-left text-white transition animate-pulse shadow-md shadow-red-950"
+                    iconSize={16}
                   >
-                    <Trash2 size={16} />
-                    <div>
-                      <div className="font-medium">Clear All Data</div>
-                      <div className="text-xs text-neutral-500">Reset workspace</div>
+                    <div className="flex items-center gap-2.5">
+                      <Trash2 size={16} />
+                      <div>
+                        <div className="font-medium">Clear All Data</div>
+                        <div className="text-xs text-neutral-500">Reset workspace</div>
+                      </div>
                     </div>
-                  </button>
+                  </ConfirmDeleteButton>
                 </div>
               )}
             </div>
@@ -3024,13 +3146,14 @@ export default function App() {
                             >
                               <Eye size={14} />
                             </button>
-                            <button 
-                              onClick={() => removeTask(t.id)}
+                            <ConfirmDeleteButton 
+                              onConfirm={() => removeTask(t.id)}
                               title="Delete"
-                              className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-red-400"
-                            >
-                              <Trash2 size={14} />
-                            </button>
+                              confirmTitle="Click tick to confirm delete"
+                              className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-red-400 transition"
+                              confirmClassName="p-1 rounded bg-red-600 text-white animate-pulse transition"
+                              iconSize={14}
+                            />
                           </div>
                         </div>
                       ))}
@@ -3356,18 +3479,17 @@ export default function App() {
                                         {pDone}/{pTotal}
                                       </span>
                                     </div>
-
-                                    <button 
-                                      onClick={() => {
-                                        if (confirm(`Remove phase "${phase.name}"?`)) {
-                                          const updatedPhases = taskPhases.filter((_, idx) => idx !== pIdx);
-                                          updatePhases(updatedPhases);
-                                        }
+                                    <ConfirmDeleteButton 
+                                      onConfirm={() => {
+                                        const updatedPhases = taskPhases.filter((_, idx) => idx !== pIdx);
+                                        updatePhases(updatedPhases);
                                       }}
-                                      className="text-neutral-500 hover:text-red-400 p-1"
-                                    >
-                                      <Trash2 size={12} />
-                                    </button>
+                                      title={`Remove phase "${phase.name}"`}
+                                      confirmTitle="Click tick to confirm phase removal"
+                                      className="text-neutral-500 hover:text-red-400 p-1 transition"
+                                      confirmClassName="bg-red-600 text-white rounded p-1 animate-pulse transition"
+                                      iconSize={12}
+                                    />
                                   </div>
 
                                   {/* Subtasks inside this phase */}
@@ -3601,10 +3723,9 @@ export default function App() {
                                               <Link2Off size={13} />
                                               <span className="hidden sm:inline">Unlink</span>
                                             </button>
-                                            <button 
-                                              onClick={async () => {
+                                            <ConfirmDeleteButton 
+                                              onConfirm={async () => {
                                                 // Delete permanently from Vault & all tasks
-                                                if (!confirm(`Delete "${audio.name || 'Voice Memo'}" permanently from Vault and all tasks?`)) return;
                                                 const updated = taskAudios.filter((_, idx) => idx !== aIdx);
                                                 updateCurrentTask({
                                                   audios: updated,
@@ -3631,10 +3752,11 @@ export default function App() {
                                                 }
                                               }}
                                               className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
+                                              confirmClassName="p-1 rounded bg-red-600 text-white animate-pulse transition"
                                               title="Delete permanently from Vault"
-                                            >
-                                              <Trash2 size={13} />
-                                            </button>
+                                              confirmTitle="Click tick to confirm deletion"
+                                              iconSize={13}
+                                            />
                                           </div>
                                         </div>
                                         <audio controls src={audio.url} className="w-full h-8" />
@@ -3707,10 +3829,9 @@ export default function App() {
                                             <Link2Off size={13} />
                                             <span className="hidden sm:inline">Unlink</span>
                                           </button>
-                                          <button 
-                                            onClick={async () => {
+                                          <ConfirmDeleteButton 
+                                            onConfirm={async () => {
                                               // Delete permanently from Vault & all tasks
-                                              if (!confirm(`Delete "${doc.name}" permanently from Vault and all tasks?`)) return;
                                               const updatedDocs = current.documents.filter((_, dIdx) => dIdx !== idx);
                                               updateCurrentTask({ documents: updatedDocs });
                                               const docId = doc.id;
@@ -3733,10 +3854,11 @@ export default function App() {
                                               }
                                             }}
                                             className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
+                                            confirmClassName="p-1 rounded bg-red-600 text-white animate-pulse transition"
                                             title="Delete permanently from Vault"
-                                          >
-                                            <Trash2 size={13} />
-                                          </button>
+                                            confirmTitle="Click tick to confirm deletion"
+                                            iconSize={13}
+                                          />
                                         </div>
                                       </div>
                                     ))}
@@ -3807,10 +3929,9 @@ export default function App() {
                                           >
                                             <Link2Off size={13} />
                                           </button>
-                                          <button
-                                            onClick={async () => {
+                                          <ConfirmDeleteButton
+                                            onConfirm={async () => {
                                               // Delete permanently from Vault & all tasks
-                                              if (!confirm(`Delete image permanently from Vault and all tasks?`)) return;
                                               const updatedImages = current.images.filter((_, iIdx) => iIdx !== idx);
                                               updateCurrentTask({ images: updatedImages });
                                               const imgId = img.id;
@@ -3832,11 +3953,12 @@ export default function App() {
                                                 }
                                               }
                                             }}
-                                            className="p-1.5 rounded-lg bg-red-950/80 hover:bg-red-900 text-red-300"
+                                            className="p-1.5 rounded-lg bg-red-950/80 hover:bg-red-900 text-red-300 transition"
+                                            confirmClassName="p-1.5 rounded-lg bg-red-600 text-white animate-pulse transition"
                                             title="Delete permanently from Vault"
-                                          >
-                                            <Trash2 size={13} />
-                                          </button>
+                                            confirmTitle="Click tick to confirm deletion"
+                                            iconSize={13}
+                                          />
                                         </div>
                                       </div>
                                     ))}
@@ -3923,14 +4045,19 @@ export default function App() {
                     {allVaultUnified.length} Assets
                   </span>
                   {unlinkedVaultCount > 0 && (
-                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    <button
+                      onClick={() => setVaultCategoryFilter(vaultCategoryFilter === 'unlinked' ? 'all' : 'unlinked')}
+                      className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border transition ${
+                        vaultCategoryFilter === 'unlinked'
+                          ? 'bg-amber-400 text-black border-amber-400 font-bold'
+                          : 'bg-amber-500/15 text-amber-300 border-amber-500/30 hover:bg-amber-500/25'
+                      }`}
+                      title="Toggle filter for unlinked assets"
+                    >
                       {unlinkedVaultCount} Unlinked
-                    </span>
+                    </button>
                   )}
                 </div>
-                <p className="text-sm text-neutral-400 mt-1">
-                  Unified multimodal asset gallery • Documents, Audio, Visuals & Video
-                </p>
               </div>
 
               {/* Header Actions */}
@@ -3977,14 +4104,17 @@ export default function App() {
 
                 {/* Purge Unlinked if any */}
                 {unlinkedVaultCount > 0 && (
-                  <button
-                    onClick={handlePurgeUnlinkedAssets}
-                    className="px-3 py-2 bg-neutral-900 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 border border-neutral-800 hover:border-red-500/40 rounded-xl text-xs font-medium transition flex items-center gap-1.5"
+                  <ConfirmDeleteButton
+                    onConfirm={handlePurgeUnlinkedAssets}
                     title="Permanently remove all unlinked assets from Vault"
-                  >
-                    <Trash2 size={13} />
-                    <span className="hidden sm:inline">Purge Unlinked</span>
-                  </button>
+                    confirmTitle="Click tick to confirm purging unlinked assets"
+                    confirmText="Confirm Purge?"
+                    defaultText="Purge Unlinked"
+                    showText={true}
+                    className="px-3 py-2 bg-neutral-900 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 border border-neutral-800 hover:border-red-500/40 rounded-xl text-xs font-medium transition flex items-center gap-1.5"
+                    confirmClassName="px-3 py-2 bg-red-600 hover:bg-red-500 text-white border border-red-500 rounded-xl text-xs font-bold transition flex items-center gap-1.5 animate-pulse shadow-md shadow-red-950"
+                    iconSize={13}
+                  />
                 )}
 
                 <button 
@@ -3996,13 +4126,13 @@ export default function App() {
               </div>
             </div>
 
-            {/* Vault Stats Bar */}
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            {/* Vault Filter Cards */}
+            <div className={`grid grid-cols-2 sm:grid-cols-3 ${unlinkedVaultCount > 0 ? 'lg:grid-cols-6' : 'lg:grid-cols-5'} gap-3`}>
               <div 
                 onClick={() => setVaultCategoryFilter('all')}
                 className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
                   vaultCategoryFilter === 'all' 
-                    ? 'bg-neutral-900 border-white text-white' 
+                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
                     : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
                 }`}
               >
@@ -4010,14 +4140,14 @@ export default function App() {
                   <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">All Assets</div>
                   <div className="text-xl font-bold text-white mt-0.5">{allVaultUnified.length}</div>
                 </div>
-                <HardDrive size={20} className="text-neutral-500" />
+                <HardDrive size={20} className={vaultCategoryFilter === 'all' ? 'text-white' : 'text-neutral-500'} />
               </div>
 
               <div 
                 onClick={() => setVaultCategoryFilter('documents')}
                 className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
                   vaultCategoryFilter === 'documents' 
-                    ? 'bg-neutral-900 border-white text-white' 
+                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
                     : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
                 }`}
               >
@@ -4025,14 +4155,14 @@ export default function App() {
                   <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Docs & PDFs</div>
                   <div className="text-xl font-bold text-white mt-0.5">{allVaultDocs.length}</div>
                 </div>
-                <FileText size={20} className="text-neutral-500" />
+                <FileText size={20} className={vaultCategoryFilter === 'documents' ? 'text-white' : 'text-neutral-500'} />
               </div>
 
               <div 
                 onClick={() => setVaultCategoryFilter('audio')}
                 className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
                   vaultCategoryFilter === 'audio' 
-                    ? 'bg-neutral-900 border-white text-white' 
+                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
                     : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
                 }`}
               >
@@ -4040,14 +4170,14 @@ export default function App() {
                   <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Voice Memos</div>
                   <div className="text-xl font-bold text-white mt-0.5">{allVaultAudios.length}</div>
                 </div>
-                <Volume2 size={20} className="text-neutral-500" />
+                <Volume2 size={20} className={vaultCategoryFilter === 'audio' ? 'text-white' : 'text-neutral-500'} />
               </div>
 
               <div 
                 onClick={() => setVaultCategoryFilter('images')}
                 className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
                   vaultCategoryFilter === 'images' 
-                    ? 'bg-neutral-900 border-white text-white' 
+                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
                     : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
                 }`}
               >
@@ -4055,14 +4185,14 @@ export default function App() {
                   <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Images</div>
                   <div className="text-xl font-bold text-white mt-0.5">{allVaultImages.length}</div>
                 </div>
-                <ImageIcon size={20} className="text-neutral-500" />
+                <ImageIcon size={20} className={vaultCategoryFilter === 'images' ? 'text-white' : 'text-neutral-500'} />
               </div>
 
               <div 
                 onClick={() => setVaultCategoryFilter('videos')}
                 className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
                   vaultCategoryFilter === 'videos' 
-                    ? 'bg-neutral-900 border-white text-white' 
+                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
                     : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
                 }`}
               >
@@ -4070,8 +4200,25 @@ export default function App() {
                   <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Videos</div>
                   <div className="text-xl font-bold text-white mt-0.5">{allVaultVideos.length}</div>
                 </div>
-                <Video size={20} className="text-neutral-500" />
+                <Video size={20} className={vaultCategoryFilter === 'videos' ? 'text-white' : 'text-neutral-500'} />
               </div>
+
+              {unlinkedVaultCount > 0 && (
+                <div 
+                  onClick={() => setVaultCategoryFilter('unlinked')}
+                  className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
+                    vaultCategoryFilter === 'unlinked' 
+                      ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-sm' 
+                      : 'bg-black border-neutral-800 text-neutral-400 hover:border-amber-500/40'
+                  }`}
+                >
+                  <div>
+                    <div className="text-[11px] font-medium uppercase tracking-wider text-amber-400/90">Unlinked</div>
+                    <div className="text-xl font-bold text-amber-300 mt-0.5">{unlinkedVaultCount}</div>
+                  </div>
+                  <Link2Off size={20} className={vaultCategoryFilter === 'unlinked' ? 'text-amber-300' : 'text-amber-500/60'} />
+                </div>
+              )}
             </div>
 
             {/* Vault Filter & Search Toolbar */}
@@ -4095,58 +4242,6 @@ export default function App() {
                     <X size={13} />
                   </button>
                 )}
-              </div>
-
-              {/* Filter Pills */}
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 text-xs">
-                <button
-                  onClick={() => setVaultCategoryFilter('all')}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
-                    vaultCategoryFilter === 'all' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
-                  }`}
-                >
-                  All ({allVaultUnified.length})
-                </button>
-                <button
-                  onClick={() => setVaultCategoryFilter('documents')}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
-                    vaultCategoryFilter === 'documents' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
-                  }`}
-                >
-                  Docs ({allVaultDocs.length})
-                </button>
-                <button
-                  onClick={() => setVaultCategoryFilter('audio')}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
-                    vaultCategoryFilter === 'audio' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
-                  }`}
-                >
-                  Audio ({allVaultAudios.length})
-                </button>
-                <button
-                  onClick={() => setVaultCategoryFilter('images')}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
-                    vaultCategoryFilter === 'images' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
-                  }`}
-                >
-                  Images ({allVaultImages.length})
-                </button>
-                <button
-                  onClick={() => setVaultCategoryFilter('videos')}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
-                    vaultCategoryFilter === 'videos' ? 'bg-white text-black font-semibold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
-                  }`}
-                >
-                  Videos ({allVaultVideos.length})
-                </button>
-                <button
-                  onClick={() => setVaultCategoryFilter('unlinked')}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition shrink-0 ${
-                    vaultCategoryFilter === 'unlinked' ? 'bg-amber-400 text-black font-bold' : 'bg-neutral-900 text-neutral-400 hover:text-white'
-                  }`}
-                >
-                  Unlinked ({unlinkedVaultCount})
-                </button>
               </div>
 
               {/* Sort & View Mode */}
