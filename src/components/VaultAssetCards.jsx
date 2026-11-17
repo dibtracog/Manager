@@ -6,9 +6,11 @@ import {
   List,
   FileText,
   Volume2,
-  Link
+  Link,
+  CloudDownload
 } from 'lucide-react';
 import { ConfirmDeleteButton } from './ConfirmDeleteButton.jsx';
+import { CloudFilePlaceholder } from './CloudFilePlaceholder.jsx';
 
 // Unified Vault Asset Card (Grid View)
 export function VaultAssetCard({ item, onPreview, onDelete, onLinkToTask, onJumpToTask }) {
@@ -22,7 +24,9 @@ export function VaultAssetCard({ item, onPreview, onDelete, onLinkToTask, onJump
       
       {/* Media / Visual Preview Header */}
       <div className="relative bg-neutral-950 border-b border-neutral-800/80">
-        {isImg ? (
+        {!item.url && (isImg || isAudio) ? (
+          <CloudFilePlaceholder name={item.name} onOpen={onPreview} className="h-36 w-full rounded-none border-0" />
+        ) : isImg ? (
           <div className="h-36 overflow-hidden cursor-pointer relative" onClick={onPreview}>
             <img src={item.url} alt={item.name} className="w-full h-full object-cover group-hover:scale-105 transition duration-300" />
             <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center text-xs font-semibold text-white transition">
@@ -155,8 +159,10 @@ export function VaultAssetRow({ item, onPreview, onDelete, onLinkToTask, onJumpT
           onClick={onPreview}
           className="w-10 h-10 rounded-lg bg-neutral-950 border border-neutral-800 flex items-center justify-center shrink-0 cursor-pointer hover:border-neutral-600 transition overflow-hidden"
         >
-          {isImg ? (
-            <img src={item.url} alt="" className="w-full h-full object-cover" />
+          {isImg && item.url ? (
+            <img src={item.url} alt="" loading="lazy" className="w-full h-full object-cover" />
+          ) : isImg ? (
+            <CloudDownload size={16} className="text-neutral-500" />
           ) : isAudio ? (
             <Volume2 size={16} className="text-neutral-400" />
           ) : isVid ? (

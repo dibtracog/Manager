@@ -116,7 +116,14 @@ function urlForRef(ref, blob) {
   return url;
 }
 
+// Above this size, skip content hashing (it needs the whole file in memory at
+// once) and use a unique id instead; such files are rarely attached twice.
+const MAX_HASH_BYTES = 32 * 1024 * 1024;
+
 async function hashBlob(blob) {
+  if (blob.size > MAX_HASH_BYTES) {
+    return 'big-' + blob.size + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  }
   try {
     const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
     return 'sha256-' + Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -138,7 +145,7 @@ export async function getBlobForUrl(url) {
   if (typeof url !== 'string') return null;
   if (url.startsWith('data:')) return dataUrlToBlob(url);
   if (url.startsWith('blob:')) {
-    const ref = urlToRef.get(url);
+    const ref = urlToRef.get(url) || aliasToRef.get(url);
     if (ref && refToBlob.has(ref)) return refToBlob.get(ref);
     try {
       return await (await fetch(url)).blob();
@@ -149,11 +156,20 @@ export async function getBlobForUrl(url) {
   return null;
 }
 
+// Other URLs already resolved to a ref this session: the File object URLs made
+// when attaching, and legacy data: URLs. Without this, every later save of the
+// task would re-read and re-hash the whole file.
+const aliasToRef = new Map();
+
 /** Converts a local media URL to a blob reference (registering the blob). */
 async function refForUrl(url) {
   if (url.startsWith('blob:') && urlToRef.has(url)) return urlToRef.get(url);
+  if (aliasToRef.has(url)) return aliasToRef.get(url);
   const blob = await getBlobForUrl(url);
-  return blob ? registerBlob(blob) : null;
+  if (!blob) return null;
+  const ref = await registerBlob(blob);
+  aliasToRef.set(url, ref);
+  return ref;
 }
 
 /**

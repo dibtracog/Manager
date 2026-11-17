@@ -1,25 +1,34 @@
-// Asynchronously read multiple desktop files as base64 DataURLs (supports Ctrl+LMB multi-select)
-export const readFilesAsDataURLs = async (fileList) => {
-  const files = Array.from(fileList || []);
-  return Promise.all(
-    files.map(file => {
-      return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          resolve({
-            id: 'asset-' + Date.now().toString() + '-' + Math.random().toString(36).substring(2, 9),
-            name: file.name,
-            size: (file.size / 1024).toFixed(1) + ' KB',
-            type: file.type || (file.name.endsWith('.pdf') ? 'application/pdf' : file.name.endsWith('.svg') ? 'image/svg+xml' : 'text/plain'),
-            url: ev.target.result,
-            createdAt: Date.now()
-          });
-        };
-        reader.readAsDataURL(file);
-      });
-    })
-  );
-};
+export function formatFileSize(bytes) {
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  return (bytes / 1024).toFixed(1) + ' KB';
+}
+
+function guessType(file) {
+  if (file.type) return file.type;
+  const name = file.name.toLowerCase();
+  if (name.endsWith('.pdf')) return 'application/pdf';
+  if (name.endsWith('.svg')) return 'image/svg+xml';
+  return 'application/octet-stream';
+}
+
+/**
+ * Turns picked/dropped/pasted files into attachment objects.
+ *
+ * The file stays binary: `url` is an object URL pointing at the File itself,
+ * so nothing is read into memory here (a 100 MB video used to become a
+ * ~133 MB base64 string). db.js stores the bytes when the task is saved.
+ * (Supports Ctrl+click multi-select.)
+ */
+export async function readFilesAsAssets(fileList) {
+  return Array.from(fileList || []).map(file => ({
+    id: 'asset-' + Date.now().toString() + '-' + Math.random().toString(36).substring(2, 9),
+    name: file.name || 'Pasted file',
+    size: formatFileSize(file.size),
+    type: guessType(file),
+    url: URL.createObjectURL(file),
+    createdAt: Date.now()
+  }));
+}
 
 // Convert Base64 DataURL to memory-safe Blob Object URL (fixes large PDF Chrome 2MB URL length limit)
 export function dataUrlToBlobUrl(dataUrl) {

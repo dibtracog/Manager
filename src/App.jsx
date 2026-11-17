@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo, lazy, Suspense } from 'react';
 import {
   Plus,
   Mic,
@@ -41,7 +41,9 @@ import {
   Circle,
   GitMerge,
   ChevronLeft,
-  ListTodo
+  ListTodo,
+  Repeat,
+  FolderKanban
 } from 'lucide-react';
 import { 
   getAllTasksFromDB, 
@@ -55,30 +57,41 @@ import {
   getBlobForUrl
 } from './db.js';
 import { calculateRelevanceScore, calculateTopFocusCount } from './formula.js';
-import { 
-  isSupabaseConfigured, 
-  signInWithGoogle, 
+// Cloud sync goes through a light facade that loads Supabase in the background
+import {
+  isSupabaseConfigured,
+  signInWithGoogle,
   signOut,
   onAuthStateChange,
-  rememberProviderToken,
-  isDriveTokenUsable,
-  onDriveTokenChange
-} from './lib/supabase.js';
-import { 
-  syncAllData, 
-  subscribeToCloudChanges, 
-  syncSingleTaskUpsert, 
-  syncSingleTaskDelete, 
+  syncAllData,
+  subscribeToCloudChanges,
+  syncSingleTaskUpsert,
+  syncSingleTaskDelete,
   syncSingleVaultUpsert,
   syncSingleVaultDelete,
-  cancelPendingDeletes
-} from './lib/sync.js';
+  cancelPendingDeletes,
+  onSyncEvent,
+  getPendingChangeCount,
+  downloadVaultAsset
+} from './lib/cloud.js';
+import { rememberProviderToken, isDriveTokenUsable, onDriveTokenChange } from './lib/driveToken.js';
+import { getKeepFilesOffline, setKeepFilesOffline } from './lib/settings.js';
+import { DriveAuthError } from './lib/googleDrive.js';
 import { GoogleIcon } from './components/GoogleIcon.jsx';
-import { readFilesAsDataURLs } from './lib/media.js';
-import { ObsidianLiveEditor } from './components/ObsidianLiveEditor.jsx';
+import { readFilesAsAssets } from './lib/media.js';
+import { CloudFilePlaceholder } from './components/CloudFilePlaceholder.jsx';
 import { ConfirmDeleteButton } from './components/ConfirmDeleteButton.jsx';
-import { FloatingStudioWindow } from './components/FloatingStudioWindow.jsx';
-import { VaultAssetCard, VaultAssetRow } from './components/VaultAssetCards.jsx';
+
+// Loaded on demand (code-split) so the first open only downloads what the feed needs
+const ObsidianLiveEditor = lazy(() => import('./components/ObsidianLiveEditor.jsx').then(m => ({ default: m.ObsidianLiveEditor })));
+const FloatingStudioWindow = lazy(() => import('./components/FloatingStudioWindow.jsx').then(m => ({ default: m.FloatingStudioWindow })));
+const VaultAssetCard = lazy(() => import('./components/VaultAssetCards.jsx').then(m => ({ default: m.VaultAssetCard })));
+const VaultAssetRow = lazy(() => import('./components/VaultAssetCards.jsx').then(m => ({ default: m.VaultAssetRow })));
+const ProjectsView = lazy(() => import('./components/ProjectsView.jsx'));
+
+const PanelFallback = ({ className = 'h-40' }) => (
+  <div className={`${className} rounded-xl border border-neutral-800 bg-neutral-950 animate-pulse`} aria-busy="true" />
+);
 import { formatTimeAgo } from './lib/format.js';
 import { buildBackupBlob, downloadBlob, parseBackup, BackupError } from './lib/backup.js';
 import { startHorizontalResize } from './lib/drag.js';
@@ -96,6 +109,14 @@ import {
   getTaskMedia,
   stripTaskMedia,
   mergeTasks,
+  REPEAT_PRESETS,
+  repeatKey,
+  repeatLabel,
+  repeatBadge,
+  nextDueFrom,
+  isRepeatDue,
+  reopenRepeatingTask,
+  normalizeTag,
 } from './lib/taskModel.js';
 
 // Completing a task with at least this much local media offers to remove it
@@ -226,12 +247,17 @@ export default function App() {
   const syncInFlightRef = useRef(null);
   const runFullSync = (activeUser) => {
     if (!activeUser) return Promise.resolve();
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      refreshPendingCount();
+      return Promise.resolve(); // resumes automatically on the 'online' event
+    }
     if (syncInFlightRef.current) return syncInFlightRef.current;
     setSyncStatus('syncing');
     const run = (async () => {
       try {
+        await flushPendingSaves(); // typing that hasn't been saved yet goes up too
         const result = await syncAllData(activeUser);
-        setTasks(await getAllTasksFromDB());
+        applyLoadedTasks(await getAllTasksFromDB());
         setVaultAssets(await getAllVaultAssetsFromDB());
         setSyncStatus(result?.success ? 'synced' : 'error');
         if (!result?.success) console.warn('Sync finished with errors:', result?.error);
@@ -240,11 +266,73 @@ export default function App() {
         setSyncStatus('error');
       } finally {
         syncInFlightRef.current = null;
+        refreshPendingCount();
       }
     })();
     syncInFlightRef.current = run;
     return run;
   };
+
+  // ── Connectivity & sync health ──
+  const [keepFilesOffline, setKeepFilesOfflineState] = useState(() => getKeepFilesOffline());
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
+  const [pendingCount, setPendingCount] = useState(0);
+  const [lastSyncedAt, setLastSyncedAt] = useState(null);
+  const refreshPendingCount = async () => {
+    if (!userRef.current) return setPendingCount(0);
+    try {
+      setPendingCount(await getPendingChangeCount());
+    } catch { /* non-critical */ }
+  };
+
+  useEffect(() => {
+    const goOnline = () => {
+      setIsOnline(true);
+      if (userRef.current) runFullSync(userRef.current);
+    };
+    const goOffline = () => {
+      setIsOnline(false);
+      refreshPendingCount();
+    };
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
+
+  // While offline (or after a failed sync) keep the "N changes waiting" count fresh
+  useEffect(() => {
+    if (!user || (isOnline && syncStatus !== 'error')) return;
+    refreshPendingCount();
+    const interval = setInterval(refreshPendingCount, 5000);
+    return () => clearInterval(interval);
+  }, [user, isOnline, syncStatus]);
+
+  // Sync activity + backup problems reported by lib/sync.js
+  useEffect(() => {
+    let failedNames = [];
+    let failTimer = null;
+    return onSyncEvent(event => {
+      if (event.kind === 'synced') {
+        setLastSyncedAt(event.at);
+        return;
+      }
+      if (event.kind === 'upload-failed') {
+        // Batch failures from one sync into a single notice
+        failedNames.push(event.name);
+        clearTimeout(failTimer);
+        failTimer = setTimeout(() => {
+          const names = failedNames;
+          failedNames = [];
+          toast.error(names.length === 1
+            ? `"${names[0]}" isn't backed up to Google Drive yet. It's safe on this device; Manager will retry on the next sync.`
+            : `${names.length} files aren't backed up to Google Drive yet. They're safe on this device; Manager will retry on the next sync.`);
+        }, 1000);
+      }
+    });
+  }, []);
 
   // Initialize Auth listener and Supabase sync.
   // supabase-js v2 emits INITIAL_SESSION on subscribe, which covers app start.
@@ -305,7 +393,7 @@ export default function App() {
   useEffect(() => {
     if (!user) return;
     const sub = subscribeToCloudChanges(user, {
-      onTasksChange: (freshTasks) => setTasks(freshTasks),
+      onTasksChange: (freshTasks) => applyLoadedTasks(freshTasks),
       onVaultChange: (freshVault) => setVaultAssets(freshVault),
     });
     return () => {
@@ -331,8 +419,38 @@ export default function App() {
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
 
-  /** Applies `mapper` to every task; saves and returns the ones it changed. */
-  const commitTasks = (mapper) => {
+  // ── Debounced saving for typing ──
+  // Text fields (title, notes, "waiting on") update the screen on every
+  // keystroke but are saved (locally and to the cloud) once typing pauses,
+  // and always when you switch task/tab or leave the app.
+  const SAVE_DEBOUNCE_MS = 700;
+  const pendingSavesRef = useRef(new Map()); // taskId → timeout id
+
+  const flushPendingSave = (id) => {
+    const timer = pendingSavesRef.current.get(id);
+    if (timer === undefined) return Promise.resolve();
+    clearTimeout(timer);
+    pendingSavesRef.current.delete(id);
+    const task = tasksRef.current.find(t => t.id === id);
+    return task ? saveTask(task) : Promise.resolve();
+  };
+  const flushPendingSaves = () => Promise.all([...pendingSavesRef.current.keys()].map(flushPendingSave));
+
+  /** Replaces state with tasks loaded from storage, keeping unsaved local edits. */
+  const applyLoadedTasks = (fresh) => {
+    const pending = pendingSavesRef.current;
+    const next = pending.size === 0
+      ? fresh
+      : fresh.map(t => (pending.has(t.id) ? (tasksRef.current.find(x => x.id === t.id) || t) : t));
+    tasksRef.current = next;
+    setTasks(next);
+  };
+
+  /**
+   * Applies `mapper` to every task; saves and returns the ones it changed.
+   * `{ debounce: true }` delays the save while the user is typing.
+   */
+  const commitTasks = (mapper, { debounce = false } = {}) => {
     const now = Date.now();
     const changed = [];
     const next = tasksRef.current.map(t => {
@@ -345,18 +463,46 @@ export default function App() {
     if (changed.length === 0) return [];
     tasksRef.current = next;
     setTasks(next);
-    changed.forEach(saveTask);
+    changed.forEach(t => {
+      const timers = pendingSavesRef.current;
+      if (timers.has(t.id)) clearTimeout(timers.get(t.id));
+      if (debounce) {
+        timers.set(t.id, setTimeout(() => flushPendingSave(t.id), SAVE_DEBOUNCE_MS));
+      } else {
+        timers.delete(t.id);
+        saveTask(t); // includes any pending typed changes
+      }
+    });
     return changed;
   };
 
   /** Updates one task. `update` is a patch object or `(task) => newTask`. */
-  const commitTask = (id, update) => {
+  const commitTask = (id, update, opts) => {
     const [changed] = commitTasks(t => {
       if (t.id !== id) return t;
       return typeof update === 'function' ? update(t) : { ...t, ...update };
-    });
+    }, opts);
     return changed;
   };
+
+  // Switching task or tab saves any typing straight away
+  useEffect(() => {
+    flushPendingSaves();
+  }, [selectedTaskId, activeTab]);
+
+  // Never lose typing: save immediately when the app is hidden or closed
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flushPendingSaves();
+    };
+    const onPageHide = () => flushPendingSaves();
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, []);
 
   /** Inserts or replaces tasks (by id) and saves them. */
   const upsertTasks = async (list) => {
@@ -410,6 +556,58 @@ export default function App() {
     if (userRef.current) {
       syncSingleVaultUpsert(vaultItem, userRef.current);
     }
+  };
+
+  // ── Attachments that live in Google Drive until opened ──
+  // Task attachments and Vault entries share ids, so a file downloaded once
+  // (into the Vault record) serves every place it's attached.
+  const vaultById = useMemo(() => new Map((vaultAssets || []).map(v => [v.id, v])), [vaultAssets]);
+
+  /** Local URL for an attachment, or '' when it's only in Google Drive. */
+  const assetUrl = (item) => item?.url || (item?.id && vaultById.get(item.id)?.url) || '';
+
+  const downloadsInFlight = useRef(new Map());
+  /** Returns a usable URL, downloading from Drive if needed ('' if unavailable). */
+  const ensureAssetUrl = async (item) => {
+    const existing = assetUrl(item);
+    if (existing) return existing;
+    const vaultItem = (item?.id && vaultById.get(item.id)) ||
+      (item?.driveFileId && vaultAssets.find(v => v.driveFileId === item.driveFileId)) ||
+      (item?.driveFileId ? item : null);
+    if (!vaultItem?.driveFileId) {
+      toast.error(`"${item?.name || 'This file'}" isn't on this device and has no Google Drive copy yet. Open it on the device you added it from.`);
+      return '';
+    }
+    const key = vaultItem.driveFileId;
+    if (!downloadsInFlight.current.has(key)) {
+      const loadingId = toast.info(`Downloading "${vaultItem.name || 'file'}" from Google Drive…`, { duration: 0 });
+      downloadsInFlight.current.set(key, downloadVaultAsset(vaultItem)
+        .then(url => {
+          setVaultAssets(prev => prev.map(v => (v.id === vaultItem.id ? { ...v, url } : v)));
+          return url;
+        })
+        .catch(err => {
+          if (err instanceof DriveAuthError) {
+            toast.error('Google Drive access expired. Reconnect Drive to download this file.', {
+              action: { label: 'Reconnect', onClick: reconnectGoogleDrive },
+            });
+          } else {
+            toast.error(`Couldn't download "${vaultItem.name || 'file'}": ${err.message}`);
+          }
+          return '';
+        })
+        .finally(() => {
+          dismissToast(loadingId);
+          downloadsInFlight.current.delete(key);
+        }));
+    }
+    return downloadsInFlight.current.get(key);
+  };
+
+  /** Opens an attachment in the floating viewer, downloading it first if needed. */
+  const openInStudio = async (item) => {
+    const url = await ensureAssetUrl(item);
+    if (url) setStudioItem({ ...item, url });
   };
 
   // ── Backup export / import (format + validation live in lib/backup.js) ──
@@ -697,7 +895,7 @@ export default function App() {
   // Direct file upload to Vault
   const handleDirectVaultUpload = async (fileList) => {
     if (!fileList || fileList.length === 0) return;
-    const parsedFiles = await readFilesAsDataURLs(fileList);
+    const parsedFiles = await readFilesAsAssets(fileList);
     for (const file of parsedFiles) {
       await registerAssetToVault(file, 'Vault Direct');
     }
@@ -798,15 +996,13 @@ export default function App() {
         if (items[i].type.indexOf('image') !== -1) {
           const file = items[i].getAsFile();
           if (file) {
-            const reader = new FileReader();
-            reader.onload = (event) => {
-              setImagesDraft(prev => [...prev, {
-                id: Date.now().toString() + Math.random().toString(),
-                name: `Screenshot_${new Date().toLocaleTimeString().replace(/:/g, '-')}.png`,
-                url: event.target.result
-              }]);
-            };
-            reader.readAsDataURL(file);
+            // Kept binary (object URL), like picked files
+            setImagesDraft(prev => [...prev, {
+              id: Date.now().toString() + Math.random().toString(),
+              name: `Screenshot_${new Date().toLocaleTimeString().replace(/:/g, '-')}.png`,
+              type: file.type || 'image/png',
+              url: URL.createObjectURL(file)
+            }]);
           }
         }
       }
@@ -880,7 +1076,7 @@ export default function App() {
       toast.success(`Added ${fileList.length} file(s) to the Vault`);
       return;
     }
-    const parsed = await readFilesAsDataURLs(fileList);
+    const parsed = await readFilesAsAssets(fileList);
     const images = parsed.filter(f => f.type?.startsWith('image/'));
     const docs = parsed.filter(f => !f.type?.startsWith('image/'));
     if (images.length) setImagesDraft(prev => [...prev, ...images]);
@@ -892,7 +1088,7 @@ export default function App() {
   const handleImageUpload = async (e) => {
     const fileList = e.target.files;
     if (fileList && fileList.length > 0) {
-      const parsed = await readFilesAsDataURLs(fileList);
+      const parsed = await readFilesAsAssets(fileList);
       setImagesDraft(prev => [...prev, ...parsed]);
     }
     e.target.value = '';
@@ -902,7 +1098,7 @@ export default function App() {
   const handleDocUpload = async (e) => {
     const fileList = e.target.files;
     if (fileList && fileList.length > 0) {
-      const parsed = await readFilesAsDataURLs(fileList);
+      const parsed = await readFilesAsAssets(fileList);
       setDocsDraft(prev => [...prev, ...parsed]);
     }
     e.target.value = '';
@@ -1050,8 +1246,8 @@ export default function App() {
   };
 
   // Active / Waiting / Milestone (+ optional "waiting on" note and resume date)
-  const handleSetTaskState = (taskId, patch) => {
-    commitTask(taskId, t => ({ ...t, ...patch, lastInteractedAt: Date.now() }));
+  const handleSetTaskState = (taskId, patch, opts) => {
+    commitTask(taskId, t => ({ ...t, ...patch, lastInteractedAt: Date.now() }), opts);
   };
 
   // ── Completion: animation → commit → Undo toast → optional media clean-up ──
@@ -1100,14 +1296,17 @@ export default function App() {
   };
 
   const setTaskCompleted = (taskId, done) => {
+    const now = Date.now();
     commitTask(taskId, t => ({
       ...t,
       completed: done,
-      completedAt: done ? Date.now() : null,
+      completedAt: done ? now : null,
       pinnedAt: done ? null : t.pinnedAt, // finishing a task releases its pin
-      lastInteractedAt: Date.now()
+      nextDueAt: done && t.repeat ? nextDueFrom(now, t.repeat) : null,
+      lastInteractedAt: now
     }));
   };
+
 
   const handleToggleComplete = (taskId, { animate = false } = {}) => {
     const before = tasksRef.current.find(t => t.id === taskId);
@@ -1125,17 +1324,21 @@ export default function App() {
         return next;
       });
       setTaskCompleted(taskId, true);
-      toast.success(`Completed "${before.title}"`, {
+      const comesBack = before.repeat
+        ? ` · back ${new Date(nextDueFrom(Date.now(), before.repeat)).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}`
+        : '';
+      toast.success(`Completed "${before.title}"${comesBack}`, {
         duration: 6000,
         action: {
           label: 'Undo',
           onClick: () => {
             dismissToast(mediaToastRef.current.get(taskId));
-            commitTask(taskId, t => ({ ...t, completed: false, completedAt: null, pinnedAt: before.pinnedAt || null }));
+            commitTask(taskId, t => ({ ...t, completed: false, completedAt: null, nextDueAt: null, pinnedAt: before.pinnedAt || null }));
           },
         },
       });
-      offerMediaCleanup(before);
+      // Repeating tasks keep their attachments for the next round
+      if (!before.repeat) offerMediaCleanup(before);
     };
 
     if (animate) {
@@ -1222,6 +1425,15 @@ export default function App() {
     };
   }, []);
 
+  // Repeating tasks come back once their next round is due (checked on load,
+  // every 5 minutes and whenever the tab becomes visible, via scoringNow)
+  useEffect(() => {
+    const now = Date.now();
+    if (!tasks.some(t => isRepeatDue(t, now))) return;
+    const reopened = commitTasks(t => (isRepeatDue(t, now) ? reopenRepeatingTask(t, now) : t));    if (reopened.length === 1) toast.info(`"${reopened[0].title}" is back for its next round`);
+    else if (reopened.length > 1) toast.info(`${reopened.length} repeating tasks are back in your feed`);
+  }, [tasks, scoringNow]);
+
   // Pinned tasks are always shown first (oldest pin on top) and don't use up
   // ranked slots; waiting tasks stay out of the feed until their resume date.
   const pinnedTasks = useMemo(() => {
@@ -1286,19 +1498,27 @@ export default function App() {
           <div className="flex items-center gap-2.5 z-10">
             {user ? (
               <div className="flex items-center gap-1.5">
-                {syncStatus === 'error' ? (
+                {!isOnline ? (
+                  <div
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-neutral-900 border border-neutral-700 text-neutral-300 text-[11px] font-medium"
+                    title="You're offline. Changes are saved on this device and will sync when you reconnect."
+                  >
+                    <CloudOff size={11} />
+                    <span>Offline{pendingCount > 0 ? ` · ${pendingCount} waiting` : ''}</span>
+                  </div>
+                ) : syncStatus === 'error' ? (
                   <button
                     onClick={() => runFullSync(userRef.current)}
                     className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-red-500/10 border border-red-500/20 text-red-400 hover:text-red-300 text-[11px] font-medium transition"
                     title="Some changes failed to sync (see console). Click to retry."
                   >
                     <CloudOff size={11} />
-                    <span>Sync error · Retry</span>
+                    <span>Sync error{pendingCount > 0 ? ` · ${pendingCount} waiting` : ''} · Retry</span>
                   </button>
                 ) : (
                   <div
                     className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[11px] font-medium"
-                    title="Supabase synced"
+                    title={lastSyncedAt ? `Last synced ${formatTimeAgo(lastSyncedAt).toLowerCase()}` : 'Synced'}
                   >
                     {syncStatus === 'syncing' ? (
                       <RefreshCw size={11} className="animate-spin text-emerald-400" />
@@ -1331,7 +1551,7 @@ export default function App() {
           </div>
 
           {/* Centered Segmented Navigation (desktop). Phones use the bottom tab bar. */}
-          <nav className="absolute left-1/2 -translate-x-1/2 hidden md:flex items-center gap-1 bg-neutral-950 p-1.5 rounded-xl border border-neutral-800 shadow-sm z-20">
+          <nav className="absolute left-1/2 -translate-x-1/2 hidden lg:flex items-center gap-1 bg-neutral-950 p-1.5 rounded-xl border border-neutral-800 shadow-sm z-20">
             <button 
               onClick={() => setActiveTab('feed')}
               className={`px-4 py-2 rounded-lg text-sm font-semibold transition ${
@@ -1354,7 +1574,18 @@ export default function App() {
               Workstation
             </button>
 
-            <button 
+            <button
+              onClick={() => setActiveTab('projects')}
+              className={`px-4 py-2 rounded-lg text-sm font-semibold transition ${
+                activeTab === 'projects'
+                  ? 'bg-white text-black shadow'
+                  : 'text-neutral-400 hover:text-white'
+              }`}
+            >
+              Projects
+            </button>
+
+            <button
               onClick={() => setActiveTab('vault')}
               className={`px-4 py-2 rounded-lg text-sm font-semibold transition ${
                 activeTab === 'vault' 
@@ -1413,6 +1644,11 @@ export default function App() {
                     <div className="px-3 py-2 border-b border-neutral-800/80 mb-1">
                       <div className="font-semibold text-white truncate">{user.user_metadata?.full_name || 'User'}</div>
                       <div className="text-neutral-400 text-[11px] truncate">{user.email}</div>
+                      <div className="text-[10px] text-neutral-500 mt-1.5">
+                        {!isOnline
+                          ? `Offline${pendingCount > 0 ? ` · ${pendingCount} change${pendingCount === 1 ? '' : 's'} waiting` : ''}`
+                          : lastSyncedAt ? `Last synced ${formatTimeAgo(lastSyncedAt).toLowerCase()}` : 'Not synced yet this session'}
+                      </div>
                       {driveNeedsReconnect ? (
                         <div className="flex items-center gap-1.5 mt-1.5 text-[10px] text-amber-400">
                           <span className="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
@@ -1501,7 +1737,35 @@ export default function App() {
                     Options & Data
                   </div>
 
-                  <button 
+                  {user && (
+                    <button
+                      role="switch"
+                      aria-checked={keepFilesOffline}
+                      onClick={() => {
+                        const next = !keepFilesOffline;
+                        setKeepFilesOffline(next);
+                        setKeepFilesOfflineState(next);
+                        if (next) {
+                          toast.info('Downloading your Vault files to this device…');
+                          runFullSync(userRef.current);
+                        }
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-neutral-900 text-left text-neutral-200 hover:text-white transition"
+                    >
+                      <HardDrive size={16} />
+                      <div className="flex-1">
+                        <div className="font-medium">Keep all files offline</div>
+                        <div className="text-xs text-neutral-400">
+                          {keepFilesOffline ? 'Every Vault file is stored on this device' : 'Off: files download when you open them'}
+                        </div>
+                      </div>
+                      <span className={`w-8 h-5 rounded-full p-0.5 transition shrink-0 ${keepFilesOffline ? 'bg-white' : 'bg-neutral-700'}`}>
+                        <span className={`block w-4 h-4 rounded-full transition ${keepFilesOffline ? 'translate-x-3 bg-black' : 'bg-neutral-300'}`} />
+                      </span>
+                    </button>
+                  )}
+
+                  <button
                     onClick={() => {
                       handleExportBackup();
                       setIsSettingsOpen(false);
@@ -1565,7 +1829,7 @@ export default function App() {
       </header>
 
       {/* ────────────────── MAIN SCREEN ────────────────── */}
-      <main className="flex-1 max-w-6xl w-full mx-auto p-3 sm:p-6 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-6">
+      <main className="flex-1 max-w-6xl w-full mx-auto p-3 sm:p-6 pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-6">
 
         {/* ═══════════ TAB 1: TASK FEED ═══════════ */}
         {activeTab === 'feed' && (
@@ -1915,6 +2179,11 @@ export default function App() {
                               <Target size={11} /> Milestone
                             </span>
                           )}
+                          {task.repeat && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-violet-300">
+                              <Repeat size={11} /> {repeatBadge(task.repeat)}
+                            </span>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-1 sm:gap-1.5">
@@ -1991,7 +2260,10 @@ export default function App() {
                                 <div key={audioKey} className="p-3 bg-black border border-neutral-800 rounded-xl flex items-center justify-between gap-3">
                                   <div className="flex items-center gap-2.5 min-w-0">
                                     <button 
-                                      onClick={() => togglePlayAudio(audioKey, aItem.url)}
+                                      onClick={async () => {
+                                        const url = playingAudioId === audioKey ? assetUrl(aItem) : await ensureAssetUrl(aItem);
+                                        if (url || playingAudioId === audioKey) togglePlayAudio(audioKey, url);
+                                      }}
                                       className="p-2 rounded-lg bg-white text-black hover:bg-neutral-200 transition shrink-0"
                                     >
                                       {isPlaying ? <Pause size={14} /> : <Play size={14} />}
@@ -2014,15 +2286,18 @@ export default function App() {
                       {/* Real Image Thumbnails in Feed */}
                       {task.images && task.images.length > 0 && (
                         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 mt-3">
-                          {task.images.map((img, idx) => (
-                            <img 
-                              key={idx} 
-                              src={img.url} 
-                              alt={img.name} 
-                              onClick={() => setStudioItem({ ...img, type: 'image' })}
+                          {task.images.map((img, idx) => (assetUrl(img) ? (
+                            <img
+                              key={idx}
+                              src={assetUrl(img)}
+                              alt={img.name}
+                              loading="lazy"
+                              onClick={() => openInStudio({ ...img, type: 'image' })}
                               className="h-28 w-full object-cover rounded-xl border border-neutral-800 hover:border-neutral-600 cursor-pointer transition"
                             />
-                          ))}
+                          ) : (
+                            <CloudFilePlaceholder key={idx} name={img.name} onOpen={() => openInStudio({ ...img, type: 'image' })} className="h-28 w-full" />
+                          )))}
                         </div>
                       )}
 
@@ -2032,7 +2307,7 @@ export default function App() {
                           {task.documents.map((doc, idx) => (
                             <div 
                               key={idx}
-                              onClick={() => setStudioItem(doc)}
+                              onClick={() => openInStudio(doc)}
                               className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-neutral-900 border border-neutral-800 hover:border-neutral-700 text-neutral-200 hover:text-white text-xs font-medium cursor-pointer transition"
                             >
                               <Paperclip size={13} />
@@ -2204,6 +2479,14 @@ export default function App() {
                                   </span>
                                 )}
                                 {t.state === TASK_STATES.milestone && <span className="text-amber-300 inline-flex items-center gap-0.5"><Target size={10} /> Milestone</span>}
+                                {t.repeat && (
+                                  <span className="text-violet-300 inline-flex items-center gap-0.5">
+                                    <Repeat size={10} />
+                                    {t.completed && t.nextDueAt
+                                      ? `back ${new Date(t.nextDueAt).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}`
+                                      : repeatBadge(t.repeat)}
+                                  </span>
+                                )}
                                 {t.audioUrl && <span>• Voice</span>}
                                 {t.images?.length > 0 && <span>• Image</span>}
                                 {t.documents?.length > 0 && <span>• Doc</span>}
@@ -2302,7 +2585,7 @@ export default function App() {
 
               <button
                 onClick={() => setActiveTab('feed')}
-                className="hidden md:block px-4 py-1.5 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 rounded-xl text-xs sm:text-sm font-semibold transition"
+                className="hidden lg:block px-4 py-1.5 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 rounded-xl text-xs sm:text-sm font-semibold transition"
               >
                 Back to Feed
               </button>
@@ -2440,12 +2723,13 @@ export default function App() {
                   // Update task helper
                   // Patches the latest copy of the task (not the render-time `current`),
                   // so two updates in one handler don't overwrite each other.
-                  const updateCurrentTask = (patch) => {
+                  // `{ debounce: true }` for text typed key-by-key (saved when typing pauses)
+                  const updateCurrentTask = (patch, opts) => {
                     commitTask(current.id, t => ({
                       ...t,
                       ...patch,
                       lastInteractedAt: Date.now()
-                    }));
+                    }), opts);
                   };
 
                   // Update phases helper: keeps phases & subtasks in sync (never mutates state)
@@ -2480,7 +2764,8 @@ export default function App() {
                             <input 
                               type="text" 
                               value={current.title}
-                              onChange={(e) => updateCurrentTask({ title: e.target.value })}
+                              onChange={(e) => updateCurrentTask({ title: e.target.value }, { debounce: true })}
+                              onBlur={() => flushPendingSaves()}
                               placeholder="Task Name (click to edit)..."
                               className="w-full bg-transparent text-lg sm:text-xl font-bold text-white placeholder-neutral-500 focus:outline-none"
                             />
@@ -2556,7 +2841,8 @@ export default function App() {
                                 <input
                                   type="text"
                                   value={current.waitingOn || ''}
-                                  onChange={(e) => handleSetTaskState(current.id, { waitingOn: e.target.value })}
+                                  onChange={(e) => handleSetTaskState(current.id, { waitingOn: e.target.value }, { debounce: true })}
+                                  onBlur={() => flushPendingSaves()}
                                   placeholder="Waiting on… (e.g. reply from landlord)"
                                   className="flex-1 bg-black text-xs text-white placeholder-neutral-500 px-3 py-2 rounded-lg border border-neutral-800 focus:outline-none focus:border-sky-400"
                                 />
@@ -2582,6 +2868,78 @@ export default function App() {
                               </p>
                             )}
                           </div>
+                        )}
+
+                        {/* Repeat + Tags */}
+                        <div className="flex flex-col sm:flex-row gap-2.5">
+                          {/* Repeat */}
+                          <div className="flex items-center gap-2 bg-neutral-950 border border-neutral-800 rounded-xl px-2.5 py-1.5 sm:w-56 shrink-0">
+                            <Repeat size={14} className={current.repeat ? 'text-violet-300 shrink-0' : 'text-neutral-500 shrink-0'} />
+                            <select
+                              value={REPEAT_PRESETS.some(p => p.key === repeatKey(current.repeat)) ? repeatKey(current.repeat) : 'custom'}
+                              onChange={(e) => {
+                                const preset = REPEAT_PRESETS.find(p => p.key === e.target.value);
+                                if (!preset) return;
+                                commitTask(current.id, t => ({
+                                  ...t,
+                                  repeat: preset.repeat,
+                                  // Already done? schedule (or cancel) the next round right away
+                                  nextDueAt: t.completed && preset.repeat ? nextDueFrom(t.completedAt || Date.now(), preset.repeat) : null,
+                                }));
+                              }}
+                              className="flex-1 min-w-0 bg-transparent text-xs text-white py-1 focus:outline-none [color-scheme:dark]"
+                              aria-label="Repeat"
+                            >
+                              {REPEAT_PRESETS.map(p => <option key={p.key} value={p.key}>{p.label}</option>)}
+                              {!REPEAT_PRESETS.some(p => p.key === repeatKey(current.repeat)) && (
+                                <option value="custom">{repeatLabel(current.repeat)}</option>
+                              )}
+                            </select>
+                          </div>
+
+                          {/* Tags */}
+                          <div className="flex-1 flex flex-wrap items-center gap-1.5 bg-neutral-950 border border-neutral-800 focus-within:border-neutral-600 rounded-xl px-2.5 py-1.5 min-h-[40px]">
+                            <Hash size={13} className="text-neutral-500 shrink-0" />
+                            {(current.tags || []).map(tag => (
+                              <span key={tag} className="inline-flex items-center gap-1 text-[11px] bg-neutral-900 border border-neutral-800 text-neutral-200 pl-2 pr-1 py-0.5 rounded-md">
+                                #{tag}
+                                <button
+                                  onClick={() => commitTask(current.id, t => ({ ...t, tags: (t.tags || []).filter(x => x !== tag) }))}
+                                  className="p-0.5 text-neutral-500 hover:text-white"
+                                  title={`Remove #${tag}`}
+                                >
+                                  <X size={10} />
+                                </button>
+                              </span>
+                            ))}
+                            <input
+                              type="text"
+                              placeholder={(current.tags || []).length ? 'Add tag' : 'Add tags (e.g. home, dev)'}
+                              onKeyDown={(e) => {
+                                if ((e.key === 'Enter' || e.key === ',' || e.key === ' ') && e.currentTarget.value.trim()) {
+                                  e.preventDefault();
+                                  const tag = normalizeTag(e.currentTarget.value);
+                                  if (tag) commitTask(current.id, t => ({ ...t, tags: [...new Set([...(t.tags || []), tag])] }));
+                                  e.currentTarget.value = '';
+                                }
+                                if (e.key === 'Backspace' && !e.currentTarget.value && (current.tags || []).length) {
+                                  commitTask(current.id, t => ({ ...t, tags: (t.tags || []).slice(0, -1) }));
+                                }
+                              }}
+                              onBlur={(e) => {
+                                const tag = normalizeTag(e.currentTarget.value);
+                                if (tag) commitTask(current.id, t => ({ ...t, tags: [...new Set([...(t.tags || []), tag])] }));
+                                e.currentTarget.value = '';
+                              }}
+                              className="flex-1 min-w-[90px] bg-transparent text-xs text-white placeholder-neutral-500 py-1 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        {current.completed && current.repeat && current.nextDueAt && (
+                          <p className="text-[11px] text-violet-300/90 -mt-2 px-1">
+                            Comes back {new Date(current.nextDueAt).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })}
+                            {current.completionCount ? ` · done ${current.completionCount + 1} times` : ''}
+                          </p>
                         )}
 
                         {/* Overall Progress Bar */}
@@ -2759,10 +3117,12 @@ export default function App() {
                         </div>
 
                         {/* Obsidian-Style Live Preview Scratchpad & Notes */}
-                        <ObsidianLiveEditor 
-                          value={current.description || ''} 
-                          onChange={(val) => updateCurrentTask({ description: val })} 
-                        />
+                        <Suspense fallback={<PanelFallback className="h-48" />}>
+                          <ObsidianLiveEditor
+                            value={current.description || ''}
+                            onChange={(val) => updateCurrentTask({ description: val }, { debounce: true })}
+                          />
+                        </Suspense>
 
                       </div>
 
@@ -2817,7 +3177,7 @@ export default function App() {
                                         onChange={async (e) => {
                                           const fileList = e.target.files;
                                           if (fileList && fileList.length > 0) {
-                                            const parsed = await readFilesAsDataURLs(fileList);
+                                            const parsed = await readFilesAsAssets(fileList);
                                             const newItems = parsed.map((f, idx) => ({
                                               id: 'audio-up-' + Date.now() + '-' + idx,
                                               name: f.name,
@@ -2955,7 +3315,11 @@ export default function App() {
                                             />
                                           </div>
                                         </div>
-                                        <audio controls src={audio.url} className="w-full h-8" />
+                                        {assetUrl(audio) ? (
+                                          <audio controls preload="metadata" src={assetUrl(audio)} className="w-full h-8" />
+                                        ) : (
+                                          <CloudFilePlaceholder name={audio.name} onOpen={() => ensureAssetUrl(audio)} className="w-full h-10 flex-row" />
+                                        )}
                                       </div>
                                     ))}
                                   </div>
@@ -2978,7 +3342,7 @@ export default function App() {
                                       onChange={async (e) => {
                                         const fileList = e.target.files;
                                         if (fileList && fileList.length > 0) {
-                                          const parsedDocs = await readFilesAsDataURLs(fileList);
+                                          const parsedDocs = await readFilesAsAssets(fileList);
                                           const updatedDocs = [
                                             ...(current.documents || []),
                                             ...parsedDocs
@@ -3002,7 +3366,7 @@ export default function App() {
                                         className="p-2.5 bg-neutral-950 border border-neutral-800 hover:border-neutral-700 rounded-lg flex items-center justify-between text-xs transition group"
                                       >
                                         <div 
-                                          onClick={() => setStudioItem(doc)}
+                                          onClick={() => openInStudio(doc)}
                                           className="flex items-center gap-2 min-w-0 cursor-pointer flex-1"
                                           title="Click to view in Studio"
                                         >
@@ -3072,7 +3436,7 @@ export default function App() {
                                       onChange={async (e) => {
                                         const fileList = e.target.files;
                                         if (fileList && fileList.length > 0) {
-                                          const parsedImages = await readFilesAsDataURLs(fileList);
+                                          const parsedImages = await readFilesAsAssets(fileList);
                                           const updatedImages = [
                                             ...(current.images || []),
                                             ...parsedImages
@@ -3092,17 +3456,22 @@ export default function App() {
                                   <div className="grid grid-cols-2 gap-2">
                                     {current.images.map((img, idx) => (
                                       <div key={idx} className="relative group rounded-xl overflow-hidden border border-neutral-800 hover:border-neutral-600 bg-neutral-950">
-                                        <img 
-                                          src={img.url} 
-                                          alt={img.name} 
-                                          onClick={() => setStudioItem({ ...img, type: 'image' })} 
-                                          className="h-28 w-full object-cover cursor-pointer transition group-hover:scale-105 duration-200"
-                                        />
+                                        {assetUrl(img) ? (
+                                          <img
+                                            src={assetUrl(img)}
+                                            alt={img.name}
+                                            loading="lazy"
+                                            onClick={() => openInStudio({ ...img, type: 'image' })}
+                                            className="h-28 w-full object-cover cursor-pointer transition group-hover:scale-105 duration-200"
+                                          />
+                                        ) : (
+                                          <CloudFilePlaceholder name={img.name} onOpen={() => openInStudio({ ...img, type: 'image' })} className="h-28 w-full rounded-none border-0" />
+                                        )}
                                         
                                         {/* Hover Overlay with Studio View, Unlink, and Delete */}
                                         <div className="absolute inset-x-0 bottom-0 sm:inset-0 bg-gradient-to-t from-black/85 to-transparent sm:bg-none sm:bg-black/70 sm:opacity-0 sm:group-hover:opacity-100 transition flex items-end sm:items-center justify-end sm:justify-center gap-2 p-1.5 sm:p-1">
                                           <button
-                                            onClick={() => setStudioItem({ ...img, type: 'image' })}
+                                            onClick={() => openInStudio({ ...img, type: 'image' })}
                                             className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-white"
                                             title="View in Studio"
                                           >
@@ -3216,8 +3585,23 @@ export default function App() {
           </div>
         )}
 
+        {/* ═══════════ TAB: PROJECTS & AREAS ═══════════ */}
+        {activeTab === 'projects' && (
+          <Suspense fallback={<PanelFallback className="h-96" />}>
+            <ProjectsView
+              tasks={tasks}
+              onOpenTask={(id) => {
+                setSelectedTaskId(id);
+                setActiveTab('workstation');
+                window.scrollTo({ top: 0 });
+              }}
+            />
+          </Suspense>
+        )}
+
         {/* ═══════════ TAB 3: VAULT VIEW ═══════════ */}
         {activeTab === 'vault' && (
+          <Suspense fallback={<PanelFallback className="h-96" />}>
           <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-6 lg:min-h-[700px] flex flex-col gap-5 sm:gap-6">
             
             {/* Vault Header */}
@@ -3468,7 +3852,7 @@ export default function App() {
                     <VaultAssetCard 
                       key={item.id || item.url || idx}
                       item={item}
-                      onPreview={() => setStudioItem(item)}
+                      onPreview={() => openInStudio(item)}
                       onDelete={() => handleDeleteVaultAsset(item, item.category)}
                       onLinkToTask={() => setLinkingAsset(item)}
                       onJumpToTask={handleJumpToTask}
@@ -3481,7 +3865,7 @@ export default function App() {
                     <VaultAssetRow 
                       key={item.id || item.url || idx}
                       item={item}
-                      onPreview={() => setStudioItem(item)}
+                      onPreview={() => openInStudio(item)}
                       onDelete={() => handleDeleteVaultAsset(item, item.category)}
                       onLinkToTask={() => setLinkingAsset(item)}
                       onJumpToTask={handleJumpToTask}
@@ -3512,6 +3896,7 @@ export default function App() {
             )}
 
           </div>
+          </Suspense>
         )}
 
       </main>
@@ -3536,13 +3921,15 @@ export default function App() {
 
       {/* ────────────────── DESKTOP-GRADE DYNAMIC FLOATING STUDIO WINDOW ────────────────── */}
       {(studioItem || viewerDoc) && (
-        <FloatingStudioWindow 
-          item={studioItem || viewerDoc} 
-          onClose={() => { 
-            setStudioItem(null); 
-            setViewerDoc(null); 
-          }} 
-        />
+        <Suspense fallback={null}>
+          <FloatingStudioWindow
+            item={studioItem || viewerDoc}
+            onClose={() => {
+              setStudioItem(null);
+              setViewerDoc(null);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* ────────────────── VAULT REFERENCE PICKER MODAL ────────────────── */}
@@ -3625,7 +4012,9 @@ export default function App() {
                       }}
                       className="relative group cursor-pointer border border-neutral-800 hover:border-neutral-600 rounded-lg overflow-hidden h-20"
                     >
-                      <img src={img.url} alt="" className="w-full h-full object-cover" />
+                      {assetUrl(img)
+                        ? <img src={assetUrl(img)} alt="" loading="lazy" className="w-full h-full object-cover" />
+                        : <div className="w-full h-full flex items-center justify-center text-[10px] text-neutral-500 bg-neutral-900">In Drive</div>}
                       <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex items-center justify-center text-xs font-bold text-white transition">
                         + Link
                       </div>
@@ -3845,13 +4234,14 @@ export default function App() {
 
       {/* ── Mobile bottom tab bar ── */}
       <nav
-        className="md:hidden fixed bottom-0 inset-x-0 z-50 bg-black/95 backdrop-blur border-t border-neutral-800 pb-[env(safe-area-inset-bottom)]"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-50 bg-black/95 backdrop-blur border-t border-neutral-800 pb-[env(safe-area-inset-bottom)]"
         aria-label="Sections"
       >
-        <div className="grid grid-cols-3">
+        <div className="grid grid-cols-4">
           {[
             { id: 'feed', label: 'Feed', icon: ListTodo },
             { id: 'workstation', label: 'Workstation', icon: LayoutGrid },
+            { id: 'projects', label: 'Projects', icon: FolderKanban },
             { id: 'vault', label: 'Vault', icon: HardDrive },
           ].map(({ id, label, icon: Icon }) => (
             <button

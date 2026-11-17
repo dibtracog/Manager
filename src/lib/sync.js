@@ -10,6 +10,7 @@ import {
   deleteFromDriveAppData,
   DriveAuthError,
 } from './googleDrive.js';
+import { getKeepFilesOffline, setKeepFilesOffline } from './settings.js';
 import {
   getBlobForUrl,
   storeBlob,
@@ -24,6 +25,22 @@ import {
 } from '../db.js';
 
 const HEAVY_ASSET_KEYS = ['documents', 'images', 'audios', 'videos'];
+
+// ── Events for the UI: backup failures and successful sync activity ──
+const syncListeners = new Set();
+/** cb({ kind: 'upload-failed', name } | { kind: 'synced', at }) */
+export function onSyncEvent(cb) {
+  syncListeners.add(cb);
+  return () => syncListeners.delete(cb);
+}
+function emitSync(event) {
+  syncListeners.forEach(cb => {
+    try { cb(event); } catch { /* UI listener errors must not break sync */ }
+  });
+}
+
+// ── "Keep all files offline" (otherwise Drive files download when opened) ──
+export { getKeepFilesOffline, setKeepFilesOffline };
 
 // Local-only bookkeeping fields that must never be written to the cloud.
 // `_syncedAt` = the cloud `updated_at` (ms) this record last matched.
@@ -431,8 +448,9 @@ export async function syncAllData(user) {
         if (!local || cloudTs > assetTimestamp(local)) {
           const merged = vaultFromRow(cloudRow, local);
 
-          // Fetch the blob from Drive if we don't hold it locally
-          if (!merged.url && cloudRow.drive_file_id && providerToken) {
+          // Fetch the blob from Drive now only if "keep all files offline" is on;
+          // otherwise it downloads when first opened (saves mobile data).
+          if (!merged.url && cloudRow.drive_file_id && providerToken && getKeepFilesOffline()) {
             try {
               const blob = await downloadFromDriveAppData(cloudRow.drive_file_id, providerToken);
               merged.url = await storeBlob(blob);
@@ -476,6 +494,7 @@ export async function syncAllData(user) {
           } catch (driveErr) {
             handleDriveError(driveErr);
             if (driveErr instanceof DriveAuthError) providerToken = null;
+            else emitSync({ kind: 'upload-failed', name: local.name || 'A file' });
             console.warn(`Failed to upload ${local.name} to Google Drive:`, driveErr);
           }
         }
@@ -497,6 +516,7 @@ export async function syncAllData(user) {
     }
 
     const driveReady = Boolean(await getGoogleProviderToken());
+    if (failures === 0) emitSync({ kind: 'synced', at: Date.now() });
     return failures === 0
       ? { success: true, mode: 'cloud', driveReady }
       : { success: false, mode: 'cloud', driveReady, error: new Error(`${failures} sync operation(s) failed`) };
@@ -584,6 +604,7 @@ export async function syncSingleTaskUpsert(task, user) {
     const ts = taskTimestamp(task) || Date.now();
     const { error } = await supabase.from('manager_tasks').upsert(taskRow(task, user, ts));
     if (error) throw error;
+    emitSync({ kind: 'synced', at: Date.now() });
     // Only record the sync if the local copy wasn't edited again meanwhile
     const current = await getTaskFromDB(task.id);
     if (current && taskTimestamp(current) === ts) {
@@ -632,6 +653,7 @@ export async function syncSingleVaultUpsert(asset, user) {
         asset.driveFileId = driveFileId;
       } catch (err) {
         handleDriveError(err);
+        if (!(err instanceof DriveAuthError)) emitSync({ kind: 'upload-failed', name: asset.name || 'A file' });
         console.warn('Drive upload error:', err);
       }
     }
@@ -652,6 +674,36 @@ export async function syncSingleVaultUpsert(asset, user) {
     console.warn('Background vault sync error:', err);
     return asset;
   }
+}
+
+/**
+ * Downloads a Vault file from Google Drive on demand, stores it on this device
+ * and returns its local URL. Throws DriveAuthError when Drive needs reconnecting.
+ */
+export async function downloadVaultAsset(asset) {
+  if (!asset?.driveFileId) throw new Error('This file has no Google Drive copy.');
+  const providerToken = await getGoogleProviderToken();
+  if (!providerToken) throw new DriveAuthError('Google Drive needs to be reconnected.');
+  try {
+    const blob = await downloadFromDriveAppData(asset.driveFileId, providerToken);
+    const url = await storeBlob(blob);
+    const current = (await getVaultAssetFromDB(asset.id)) || asset;
+    // Same timestamps: having the file locally isn't a change to sync
+    await saveVaultAssetToDB({ ...current, url });
+    return url;
+  } catch (err) {
+    handleDriveError(err);
+    throw err;
+  }
+}
+
+/** Number of local changes not yet confirmed by the cloud (edits + queued deletes). */
+export async function getPendingChangeCount() {
+  const [tasks, vault] = await Promise.all([getAllTasksFromDB(), getAllVaultAssetsFromDB()]);
+  const outbox = readOutbox();
+  const unsyncedTasks = tasks.filter(t => taskTimestamp(t) > (t._syncedAt || 0)).length;
+  const unsyncedVault = vault.filter(v => assetTimestamp(v) > (v._syncedAt || 0)).length;
+  return unsyncedTasks + unsyncedVault + outbox.tasks.length + outbox.vault.length;
 }
 
 /**

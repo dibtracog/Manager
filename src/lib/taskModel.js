@@ -4,15 +4,20 @@
 
 const MEDIA_LIST_KEYS = ['documents', 'images', 'audios', 'videos'];
 const DEFAULT_PHASE_NAME = 'Checkpoints';
+const DEFAULT_PHASE_ID = 'default-p1';
+
+// The Workstation shows plain steps inside an implicit "Checkpoints" phase.
+// Older versions saved that implicit phase as a real one; treat it as plain steps.
+const isImplicitPhaseList = (phases) => phases.length === 1 && phases[0]?.id === DEFAULT_PHASE_ID;
 
 export function hasRealPhases(task) {
-  return Array.isArray(task?.phases) && task.phases.length > 0;
+  return Array.isArray(task?.phases) && task.phases.length > 0 && !isImplicitPhaseList(task.phases);
 }
 
 /** Phases to display: real phases, or a single implicit phase built from flat subtasks. */
 export function getTaskPhases(task) {
   if (hasRealPhases(task)) return task.phases;
-  return task?.subtasks?.length ? [{ id: 'default-p1', name: DEFAULT_PHASE_NAME, subtasks: task.subtasks }] : [];
+  return task?.subtasks?.length ? [{ id: DEFAULT_PHASE_ID, name: DEFAULT_PHASE_NAME, subtasks: task.subtasks }] : [];
 }
 
 /** Every step of the task (from phases when present). */
@@ -22,8 +27,12 @@ export function getAllSteps(task) {
     : (task?.subtasks || []);
 }
 
-/** Returns a copy of the task with `phases` replaced and `subtasks` re-flattened. */
+/**
+ * Returns a copy of the task with `phases` replaced and `subtasks` re-flattened.
+ * Editing the implicit "Checkpoints" phase keeps the task as plain steps.
+ */
 export function withPhases(task, phases) {
+  if (isImplicitPhaseList(phases)) return { ...task, phases: [], subtasks: phases[0].subtasks || [] };
   return { ...task, phases, subtasks: phases.flatMap(p => p.subtasks || []) };
 }
 
@@ -70,6 +79,88 @@ export function isTaskWaiting(task, now = Date.now()) {
 
 export function isPinned(task) {
   return Boolean(task?.pinnedAt);
+}
+
+// ── Tags ──
+
+/** "#Home Repair" → "home-repair" */
+export function normalizeTag(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^#+/, '')
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^\p{L}\p{N}_-]/gu, '')
+    .slice(0, 32);
+}
+
+// ── Recurring tasks ──
+// repeat: { every: number >= 1, unit: 'day' | 'week' | 'month' }
+// Completing a repeating task sets `nextDueAt`; when that time passes the task
+// comes back to the feed with its steps unticked.
+
+export const REPEAT_PRESETS = [
+  { key: 'off', label: "Doesn't repeat", repeat: null },
+  { key: '1-day', label: 'Every day', repeat: { every: 1, unit: 'day' } },
+  { key: '1-week', label: 'Every week', repeat: { every: 1, unit: 'week' } },
+  { key: '2-week', label: 'Every 2 weeks', repeat: { every: 2, unit: 'week' } },
+  { key: '1-month', label: 'Every month', repeat: { every: 1, unit: 'month' } },
+  { key: '3-month', label: 'Every 3 months', repeat: { every: 3, unit: 'month' } },
+  { key: '6-month', label: 'Every 6 months', repeat: { every: 6, unit: 'month' } },
+  { key: '12-month', label: 'Every year', repeat: { every: 12, unit: 'month' } },
+];
+
+export function repeatKey(repeat) {
+  return repeat ? `${repeat.every}-${repeat.unit}` : 'off';
+}
+
+export function repeatLabel(repeat) {
+  if (!repeat) return '';
+  const preset = REPEAT_PRESETS.find(p => p.key === repeatKey(repeat));
+  if (preset) return preset.label;
+  return `Every ${repeat.every} ${repeat.unit}${repeat.every === 1 ? '' : 's'}`;
+}
+
+/** Short badge text: "Daily", "Weekly", "Every 2 weeks", "Monthly"… */
+export function repeatBadge(repeat) {
+  if (!repeat) return '';
+  const { every, unit } = repeat;
+  if (every === 1) return { day: 'Daily', week: 'Weekly', month: 'Monthly' }[unit];
+  if (every === 12 && unit === 'month') return 'Yearly';
+  return `Every ${every} ${unit}s`;
+}
+
+/** When a task completed at `from` comes back (start of that day, 6:00 local). */
+export function nextDueFrom(from, repeat) {
+  const d = new Date(from);
+  if (repeat.unit === 'day') d.setDate(d.getDate() + repeat.every);
+  else if (repeat.unit === 'week') d.setDate(d.getDate() + 7 * repeat.every);
+  else d.setMonth(d.getMonth() + repeat.every);
+  d.setHours(6, 0, 0, 0);
+  return d.getTime();
+}
+
+/** True when a completed repeating task is due to come back. */
+export function isRepeatDue(task, now = Date.now()) {
+  return Boolean(task?.completed && task.repeat && task.nextDueAt && task.nextDueAt <= now);
+}
+
+/** The task as it comes back for its next round: steps unticked, fresh in the feed. */
+export function reopenRepeatingTask(task, now = Date.now()) {
+  const untick = s => ({ ...s, done: false });
+  const base = hasRealPhases(task)
+    ? withPhases(task, task.phases.map(p => ({ ...p, subtasks: (p.subtasks || []).map(untick) })))
+    : { ...task, subtasks: (task.subtasks || []).map(untick) };
+  return {
+    ...base,
+    completed: false,
+    completedAt: null,
+    lastCompletedAt: task.completedAt || now,
+    completionCount: (task.completionCount || 0) + 1,
+    nextDueAt: null,
+    downvotes: 0,
+    lastInteractedAt: now,
+  };
 }
 
 // ── Media ──
@@ -149,9 +240,12 @@ export function mergeTasks(target, source, now = Date.now()) {
   // Steps: keep phases when either side uses them
   if (hasRealPhases(target) || hasRealPhases(source)) {
     const sourcePhases = getTaskPhases(source).map(p => (
-      p.id === 'default-p1' ? { ...p, id: 'phase-merged-' + source.id, name: `From "${source.title}"` } : p
+      p.id === DEFAULT_PHASE_ID ? { ...p, id: 'phase-merged-' + source.id, name: `From "${source.title}"` } : p
     ));
-    merged = withPhases(merged, [...getTaskPhases(target), ...sourcePhases]);
+    const targetPhases = getTaskPhases(target).map(p => (
+      p.id === DEFAULT_PHASE_ID ? { ...p, id: 'phase-steps-' + target.id } : p
+    ));
+    merged = withPhases(merged, [...targetPhases, ...sourcePhases]);
   } else {
     merged.subtasks = concatUnique(target.subtasks, source.subtasks);
   }

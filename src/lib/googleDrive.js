@@ -92,6 +92,12 @@ export async function uploadToDriveAppData({ content, name, mimeType, providerTo
     mimeType: fileMime,
   };
 
+  // Google documents multipart upload for files up to 5 MB; larger files use
+  // a resumable session (one PUT of the whole file).
+  if (blob.size > MULTIPART_MAX_BYTES) {
+    return resumableUpload({ blob, metadata, fileMime, providerToken });
+  }
+
   const boundary = '-------314159265358979323846';
   const delimiter = `\r\n--${boundary}\r\n`;
   const closeDelimiter = `\r\n--${boundary}--`;
@@ -99,13 +105,11 @@ export async function uploadToDriveAppData({ content, name, mimeType, providerTo
   const metadataPart = `${delimiter}Content-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}`;
   const mediaHeader = `${delimiter}Content-Type: ${fileMime}\r\n\r\n`;
 
-  const blobArrayBuffer = await blob.arrayBuffer();
-
-  // Combine metadata and media bytes
+  // Combine metadata and media bytes (the Blob is referenced, not copied)
   const multipartBlob = new Blob([
     metadataPart,
     mediaHeader,
-    blobArrayBuffer,
+    blob,
     closeDelimiter
   ], { type: `multipart/related; boundary=${boundary}` });
 
@@ -126,6 +130,36 @@ export async function uploadToDriveAppData({ content, name, mimeType, providerTo
     fileId: result.id,
     name: result.name,
   };
+}
+
+const MULTIPART_MAX_BYTES = 5 * 1024 * 1024;
+const DRIVE_RESUMABLE_URL = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable';
+
+async function resumableUpload({ blob, metadata, fileMime, providerToken }) {
+  // 1. Open an upload session; Google returns its URL in the Location header
+  const init = await fetch(DRIVE_RESUMABLE_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${providerToken}`,
+      'Content-Type': 'application/json; charset=UTF-8',
+      'X-Upload-Content-Type': fileMime,
+      'X-Upload-Content-Length': String(blob.size),
+    },
+    body: JSON.stringify(metadata),
+  });
+  if (!init.ok) await throwForResponse(init, 'upload');
+  const sessionUrl = init.headers.get('Location');
+  if (!sessionUrl) throw new Error('Google Drive did not return an upload session URL.');
+
+  // 2. Send the file
+  const response = await fetch(sessionUrl, {
+    method: 'PUT',
+    headers: { 'Content-Type': fileMime },
+    body: blob,
+  });
+  if (!response.ok) await throwForResponse(response, 'upload');
+  const result = await response.json();
+  return { fileId: result.id, name: result.name };
 }
 
 /**

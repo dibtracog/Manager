@@ -26,7 +26,7 @@ export function Toaster() {
 
   return (
     <div
-      className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] md:bottom-4 right-4 left-4 sm:left-auto z-[200] flex flex-col items-stretch sm:items-end gap-2 pointer-events-none"
+      className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] lg:bottom-4 right-4 left-4 sm:left-auto z-[200] flex flex-col items-stretch sm:items-end gap-2 pointer-events-none"
       role="status"
       aria-live="polite"
     >
