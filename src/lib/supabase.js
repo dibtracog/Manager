@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import { rememberProviderToken, clearProviderToken, readDriveTokenRecord } from './driveToken.js';
+import { rememberProviderToken, clearProviderToken, readDriveTokenRecord, renewDriveToken } from './driveToken.js';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
@@ -95,5 +95,20 @@ export async function getGoogleProviderToken() {
 
   const rec = readDriveTokenRecord();
   if (rec?.token && rec.expiresAt > Date.now()) return rec.token;
-  return null;
+  // Expired: swap the stored refresh token for a new one (null if we can't).
+  return renewDriveToken(supabaseAccessToken);
+}
+
+async function supabaseAccessToken() {
+  const { data: { session } } = await supabase.auth.getSession();
+  return session?.access_token || null;
+}
+
+/**
+ * Tries to restore Drive access without a sign-in (Reconnect button).
+ * Returns true on success; false means a Google sign-in is needed.
+ */
+export async function renewGoogleDriveAccess() {
+  if (!supabase) return false;
+  return Boolean(await renewDriveToken(supabaseAccessToken, { force: true }));
 }

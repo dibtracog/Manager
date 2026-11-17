@@ -85,6 +85,20 @@ export async function signInWithGoogle() {
   return mod.signInWithGoogle();
 }
 
+/** Restores Drive access without a sign-in when possible; false = sign in. */
+export async function renewGoogleDriveAccess() {
+  if (!isSupabaseConfigured) return false;
+  const mod = await loadAuth();
+  return mod.renewGoogleDriveAccess();
+}
+
+/** Renews an expired Drive token in the background (rate-limited inside). */
+export async function ensureDriveToken() {
+  if (!isSupabaseConfigured) return null;
+  const mod = await loadAuth();
+  return mod.getGoogleProviderToken();
+}
+
 export async function signOut() {
   if (!isSupabaseConfigured) return;
   const mod = await loadAuth();

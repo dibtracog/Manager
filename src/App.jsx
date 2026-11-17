@@ -86,9 +86,11 @@ import {
   downloadVaultAsset,
   getDriveUsage,
   deleteDriveFiles,
-  deleteAllCloudData
+  deleteAllCloudData,
+  renewGoogleDriveAccess,
+  ensureDriveToken
 } from './lib/cloud.js';
-import { rememberProviderToken, isDriveTokenUsable, onDriveTokenChange } from './lib/driveToken.js';
+import { rememberProviderToken, isDriveTokenUsable, hasDriveRenewal, driveNeedsReconnect as needsDriveReconnect, onDriveTokenChange } from './lib/driveToken.js';
 import { getKeepFilesOffline, setKeepFilesOffline, getShrinkPhotos, setShrinkPhotos } from './lib/settings.js';
 import { getStorageStatus, requestPersistentStorage, requestPersistenceQuietly, formatStorage } from './lib/storageStatus.js';
 import { DriveAuthError } from './lib/googleDrive.js';
@@ -526,27 +528,40 @@ export default function App() {
     };
   }, []);
 
-  // Google Drive token health: Google access tokens expire after ~1h and
-  // Supabase can't refresh them, so surface a "Reconnect Drive" prompt.
+  // Google Drive token health: Google access tokens expire after ~1h. They're
+  // renewed in the background (/api/google-refresh); "Reconnect Drive" only
+  // shows when that renewal is missing or failing.
   const [driveNeedsReconnect, setDriveNeedsReconnect] = useState(false);
   useEffect(() => {
     if (!user) {
       setDriveNeedsReconnect(false);
       return;
     }
-    const check = () => setDriveNeedsReconnect(!isDriveTokenUsable());
+    const check = () => {
+      if (!isDriveTokenUsable() && hasDriveRenewal()) ensureDriveToken().catch(() => {});
+      setDriveNeedsReconnect(needsDriveReconnect());
+    };
     check();
-    const unsubscribe = onDriveTokenChange(check);
+    const unsubscribe = onDriveTokenChange(() => setDriveNeedsReconnect(needsDriveReconnect()));
     const interval = setInterval(check, 60 * 1000);
+    const onVisible = () => { if (document.visibilityState === 'visible') check(); };
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       unsubscribe();
       clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [user]);
 
   const reconnectGoogleDrive = async () => {
     try {
-      // Re-running Google OAuth issues a fresh Drive token; SIGNED_IN then
+      // A stored refresh token can restore access without leaving the app.
+      if (await renewGoogleDriveAccess()) {
+        toast.success('Google Drive reconnected.');
+        if (userRef.current && isMainTabRef.current) runFullSync(userRef.current);
+        return;
+      }
+      // Otherwise re-run Google OAuth: it issues fresh tokens and SIGNED_IN
       // triggers a full sync that uploads/deletes anything that was deferred.
       await signInWithGoogle();
     } catch (err) {
