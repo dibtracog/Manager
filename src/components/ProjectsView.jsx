@@ -50,7 +50,7 @@ function ProjectCard({ task, onOpen }) {
   return (
     <button
       onClick={() => onOpen(task.id)}
-      className="text-left bg-black border border-neutral-800 hover:border-neutral-600 rounded-xl p-4 flex flex-col gap-3 transition"
+      className="text-left bg-neutral-950 border border-neutral-800 hover:border-neutral-600 rounded-2xl p-4 flex flex-col gap-3 transition"
     >
       <div className="flex items-start justify-between gap-3">
         <h4 className="font-semibold text-sm text-white leading-snug line-clamp-2">{task.title}</h4>
@@ -88,7 +88,7 @@ function ClusterCard({ cluster, onOpen }) {
   const [collapsed, setCollapsed] = useState(false);
   const visible = expanded ? cluster.tasks : cluster.tasks.slice(0, CLUSTER_PREVIEW);
   return (
-    <div className="bg-black border border-neutral-800 rounded-xl flex flex-col">
+    <div className="bg-neutral-950 border border-neutral-800 rounded-2xl flex flex-col">
       <button
         onClick={() => setCollapsed(c => !c)}
         className="flex items-center justify-between gap-3 px-4 py-3 text-left"
@@ -179,11 +179,11 @@ export default function ProjectsView({ tasks, onOpenTask }) {
   const hasTags = clusters.some(c => c.tag);
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-8">
       {/* Projects */}
-      <section className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-6 flex flex-col gap-4">
+      <section className="flex flex-col gap-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-lg font-bold text-white flex items-center gap-2"><FolderKanban size={18} /> Projects</h2>
+          <h2 className="text-xl font-bold tracking-tight text-white flex items-center gap-2"><FolderKanban size={18} className="text-neutral-500" /> Projects</h2>
           <span className="text-xs text-neutral-500">{projects.length} in progress</span>
         </div>
         {projects.length > 0 ? (
@@ -191,16 +191,16 @@ export default function ProjectsView({ tasks, onOpenTask }) {
             {projects.map(task => <ProjectCard key={task.id} task={task} onOpen={onOpenTask} />)}
           </div>
         ) : (
-          <p className="text-sm text-neutral-500 border border-dashed border-neutral-800 rounded-xl p-6 text-center">
+          <p className="text-sm text-neutral-500 border border-dashed border-neutral-800 rounded-2xl p-6 text-center">
             No multi-step projects yet. Add phases or a few steps to a task in the Workstation, or mark it as a Milestone.
           </p>
         )}
       </section>
 
       {/* Clusters */}
-      <section className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-6 flex flex-col gap-4">
+      <section className="flex flex-col gap-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-lg font-bold text-white flex items-center gap-2"><Layers size={18} /> By area</h2>
+          <h2 className="text-xl font-bold tracking-tight text-white flex items-center gap-2"><Layers size={18} className="text-neutral-500" /> By area</h2>
           <span className="text-xs text-neutral-500 flex items-center gap-1"><Hash size={11} /> grouped by tag</span>
         </div>
         {!hasTags && (

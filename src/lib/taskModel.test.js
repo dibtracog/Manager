@@ -17,6 +17,8 @@ import {
   mergeTasks,
   relinkAttachmentIds,
   normalizeTag,
+  extractHashtags,
+  stripTrailingHashtags,
   nextDueFrom,
   isRepeatDue,
   reopenRepeatingTask,
@@ -214,5 +216,28 @@ describe('normalizeTag', () => {
     expect(normalizeTag('#Home Repair')).toBe('home-repair');
     expect(normalizeTag('  ##dev ')).toBe('dev');
     expect(normalizeTag('!!!')).toBe('');
+  });
+});
+
+describe('extractHashtags', () => {
+  it('keeps hyphens and non-English letters, dedupes', () => {
+    expect(extractHashtags('Fix tap #home-repair #Home-Repair #घर #काम')).toEqual(['home-repair', 'घर', 'काम']);
+  });
+  it('ignores links, numbers and words like C#', () => {
+    expect(extractHashtags('see https://site.com/#section and www.x.com/#a, issue #12, learn C# #dev')).toEqual(['dev']);
+  });
+  it('finds tags at line starts and after brackets', () => {
+    expect(extractHashtags('#work\n(#urgent) notes')).toEqual(['work', 'urgent']);
+  });
+});
+
+describe('stripTrailingHashtags', () => {
+  it('removes tags typed at the end of the title only', () => {
+    expect(stripTrailingHashtags('Fix the sink #home #urgent')).toBe('Fix the sink');
+    expect(stripTrailingHashtags('Read #dev book')).toBe('Read #dev book');
+    expect(stripTrailingHashtags('Close issue #12')).toBe('Close issue #12');
+  });
+  it('keeps a title that is only tags', () => {
+    expect(stripTrailingHashtags('#home')).toBe('#home');
   });
 });

@@ -5,13 +5,20 @@
 // loads it in the background (or not at all when Supabase isn't configured)
 // and forwards calls once it's ready.
 
+import { importWithReload } from './appUpdate.js';
+
 export const isSupabaseConfigured = Boolean(
   import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY
 );
 
+// After a deploy the old file names are gone: reload once instead of
+// leaving sync silently broken until the app is restarted.
 let syncModule = null;
-const loadSync = () => (syncModule ||= import('./sync.js'));
-const loadAuth = () => import('./supabase.js');
+const loadSync = () => (syncModule ||= importWithReload(() => import('./sync.js'))().catch(err => {
+  syncModule = null; // let the next call try again
+  throw err;
+}));
+const loadAuth = importWithReload(() => import('./supabase.js'));
 
 // Start fetching right away (in parallel with the first render) when configured
 if (isSupabaseConfigured) loadSync();

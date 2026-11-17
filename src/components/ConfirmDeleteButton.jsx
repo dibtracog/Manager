@@ -46,8 +46,10 @@ export function ConfirmDeleteButton({
 
   return (
     <button
+      type="button"
       onClick={handleClick}
       title={isConfirming ? confirmTitle : title}
+      aria-label={isConfirming ? confirmTitle : title}
       className={isConfirming ? confirmClassName : className}
     >
       {isConfirming ? (

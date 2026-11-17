@@ -44,7 +44,12 @@ import {
   ListTodo,
   Repeat,
   FolderKanban,
-  Clock
+  Clock,
+  RotateCcw,
+  Check,
+  ChevronRight,
+  PanelLeftClose,
+  PanelLeftOpen
 } from 'lucide-react';
 import { 
   getAllTasksFromDB, 
@@ -90,18 +95,24 @@ import { DriveAuthError } from './lib/googleDrive.js';
 import { GoogleIcon } from './components/GoogleIcon.jsx';
 import { readFilesAsAssets } from './lib/media.js';
 import { newId } from './lib/ids.js';
+import { importWithReload, setBeforeReload } from './lib/appUpdate.js';
 import { CloudFilePlaceholder } from './components/CloudFilePlaceholder.jsx';
 import { SnoozeMenu, formatSnoozeUntil } from './components/SnoozeMenu.jsx';
 import { SwipeableCard } from './components/SwipeableCard.jsx';
 import { AudioPlayer } from './components/AudioPlayer.jsx';
 import { ConfirmDeleteButton } from './components/ConfirmDeleteButton.jsx';
+import { NotesPreview } from './components/NotesPreview.jsx';
+import { AutoGrowTextarea } from './components/AutoGrowTextarea.jsx';
+import { YouTubeEmbed } from './components/YouTubeEmbed.jsx';
+import { safeHref } from './lib/inlineMarkdown.jsx';
 
 // Loaded on demand (code-split) so the first open only downloads what the feed needs
-const ObsidianLiveEditor = lazy(() => import('./components/ObsidianLiveEditor.jsx').then(m => ({ default: m.ObsidianLiveEditor })));
-const FloatingStudioWindow = lazy(() => import('./components/FloatingStudioWindow.jsx').then(m => ({ default: m.FloatingStudioWindow })));
-const VaultAssetCard = lazy(() => import('./components/VaultAssetCards.jsx').then(m => ({ default: m.VaultAssetCard })));
-const VaultAssetRow = lazy(() => import('./components/VaultAssetCards.jsx').then(m => ({ default: m.VaultAssetRow })));
-const ProjectsView = lazy(() => import('./components/ProjectsView.jsx'));
+// (importWithReload: after a deploy, reload once instead of crashing on a missing file)
+const ObsidianLiveEditor = lazy(importWithReload(() => import('./components/ObsidianLiveEditor.jsx').then(m => ({ default: m.ObsidianLiveEditor }))));
+const FloatingStudioWindow = lazy(importWithReload(() => import('./components/FloatingStudioWindow.jsx').then(m => ({ default: m.FloatingStudioWindow }))));
+const VaultAssetCard = lazy(importWithReload(() => import('./components/VaultAssetCards.jsx').then(m => ({ default: m.VaultAssetCard }))));
+const VaultAssetRow = lazy(importWithReload(() => import('./components/VaultAssetCards.jsx').then(m => ({ default: m.VaultAssetRow }))));
+const ProjectsView = lazy(importWithReload(() => import('./components/ProjectsView.jsx')));
 
 const PanelFallback = ({ className = 'h-40' }) => (
   <div className={`${className} rounded-xl border border-neutral-800 bg-neutral-950 animate-pulse`} aria-busy="true" />
@@ -115,6 +126,7 @@ import { useAudioRecorder } from './hooks/useAudioRecorder.js';
 import { useFocusTrap } from './hooks/useFocusTrap.js';
 import {
   getTaskPhases,
+  hasRealPhases,
   withPhases,
   toggleStep,
   getFeedSteps,
@@ -132,6 +144,8 @@ import {
   isRepeatDue,
   reopenRepeatingTask,
   normalizeTag,
+  extractHashtags,
+  stripTrailingHashtags,
   resumeIfDue,
   snoozeOptions,
   snoozeTask,
@@ -140,25 +154,61 @@ import {
 
 // Completing a task with at least this much local media offers to remove it
 const MEDIA_CLEANUP_MIN_BYTES = 2 * 1024 * 1024;
+// Deleted tasks stay in "Recently deleted" this long
+const TRASH_RETENTION_DAYS = 30;
+
+// Text of the capture box, kept across restarts
+const CAPTURE_DRAFT_KEY = 'manager_capture_draft';
+function readCaptureDraft() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(CAPTURE_DRAFT_KEY) || '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function writeCaptureDraft(draft) {
+  try {
+    const empty = !draft.inputText && !draft.descriptionText && !draft.subtasksDraft?.length &&
+      !draft.newSubtaskInput && !draft.videoLinkDraft;
+    if (empty) localStorage.removeItem(CAPTURE_DRAFT_KEY);
+    else localStorage.setItem(CAPTURE_DRAFT_KEY, JSON.stringify(draft));
+  } catch { /* storage unavailable: nothing to restore later */ }
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('feed'); // 'feed' | 'workstation' | 'vault'
-  const [tasks, setTasks] = useState([]);
+  // Every task in storage, including ones in "Recently deleted" (deletedAt set).
+  // `tasks` (below) is the live list used everywhere else.
+  const [allTasks, setTasks] = useState([]);
+  const tasks = useMemo(() => allTasks.filter(t => !t.deletedAt), [allTasks]);
+  const deletedTasks = useMemo(
+    () => allTasks.filter(t => t.deletedAt).sort((a, b) => b.deletedAt - a.deletedAt),
+    [allTasks]
+  );
   const [isDirectoryOpen, setIsDirectoryOpen] = useState(false); // Toggleable directory
 
   // Settings menu state
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const settingsRef = useRef(null);
 
-  // Input states
-  const [inputText, setInputText] = useState('');
-  const [descriptionText, setDescriptionText] = useState('');
-  const [subtasksDraft, setSubtasksDraft] = useState([]);
-  const [newSubtaskInput, setNewSubtaskInput] = useState('');
+  // Input states. The text part of the capture draft is restored after the
+  // app is closed (phones often close it in the background); files and voice
+  // memos in the draft aren't.
+  const [savedDraft] = useState(readCaptureDraft);
+  const [inputText, setInputText] = useState(savedDraft.inputText || '');
+  const [descriptionText, setDescriptionText] = useState(savedDraft.descriptionText || '');
+  const [subtasksDraft, setSubtasksDraft] = useState(savedDraft.subtasksDraft || []);
+  const [newSubtaskInput, setNewSubtaskInput] = useState(savedDraft.newSubtaskInput || '');
   const [imagesDraft, setImagesDraft] = useState([]);
   const [docsDraft, setDocsDraft] = useState([]);
-  const [videoLinkDraft, setVideoLinkDraft] = useState('');
-  const [showAdvancedInputs, setShowAdvancedInputs] = useState(false);
+  const [videoLinkDraft, setVideoLinkDraft] = useState(savedDraft.videoLinkDraft || '');
+  const [showAdvancedInputs, setShowAdvancedInputs] = useState(
+    Boolean(savedDraft.descriptionText || savedDraft.subtasksDraft?.length || savedDraft.newSubtaskInput || savedDraft.videoLinkDraft)
+  );
+  useEffect(() => {
+    writeCaptureDraft({ inputText, descriptionText, subtasksDraft, newSubtaskInput, videoLinkDraft });
+  }, [inputText, descriptionText, subtasksDraft, newSubtaskInput, videoLinkDraft]);
 
   // Append mode state
   const [appendTaskId, setAppendTaskId] = useState('');
@@ -167,6 +217,7 @@ export default function App() {
   // Audio Recording State (capture bar + workstation voice notes)
   const [audioDraft, setAudioDraft] = useState(null); // { url, duration }
   const canvasRef = useRef(null);
+  const recordTargetRef = useRef(null); // task id when recording from the Workstation
   const {
     isRecording,
     seconds: recordingSeconds,
@@ -175,8 +226,17 @@ export default function App() {
     cancel: cancelRecording,
   } = useAudioRecorder({
     canvasRef,
-    onRecorded: (url, duration) => setAudioDraft({ url, duration }),
-    onError: () => toast.error('Microphone access is required to record voice notes.'),
+    onRecorded: (url, duration) => {
+      // Started from a task in the Workstation: attach it there
+      const target = recordTargetRef.current;
+      recordTargetRef.current = null;
+      if (target) attachVoiceMemo(target, url, duration);
+      else setAudioDraft({ url, duration });
+    },
+    onError: () => {
+      recordTargetRef.current = null;
+      toast.error('Microphone access is required to record voice notes.');
+    },
   });
 
   // Directory Search and Filter state
@@ -190,6 +250,8 @@ export default function App() {
 
   // Selected task for Workstation inspection
   const [selectedTaskId, setSelectedTaskId] = useState(null);
+  const selectedTaskIdRef = useRef(null);
+  selectedTaskIdRef.current = selectedTaskId;
 
   // Workstation specific states
   const [isWorkstationSidebarOpen, setIsWorkstationSidebarOpen] = useState(true);
@@ -331,6 +393,26 @@ export default function App() {
       window.removeEventListener('offline', goOffline);
     };
   }, []);
+
+  // Coming back to the app: phones pause live updates while it's in the
+  // background, so catch up on changes made elsewhere (only fetches what changed).
+  useEffect(() => {
+    const RESUME_SYNC_AFTER_MS = 30 * 1000;
+    let hiddenAt = document.visibilityState === 'hidden' ? Date.now() : null;
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+        return;
+      }
+      const away = hiddenAt ? Date.now() - hiddenAt : 0;
+      hiddenAt = null;
+      if (away >= RESUME_SYNC_AFTER_MS && userRef.current && isMainTabRef.current) {
+        runFullSync(userRef.current);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // While offline (or after a failed sync) keep the "N changes waiting" count fresh
   useEffect(() => {
@@ -586,8 +668,8 @@ export default function App() {
   // doubled every write. Instead, changes are computed from `tasksRef` (the
   // latest task list, updated synchronously here), committed to state as a
   // plain value, and saved once.
-  const tasksRef = useRef(tasks);
-  tasksRef.current = tasks;
+  const tasksRef = useRef(allTasks);
+  tasksRef.current = allTasks; // includes deleted tasks; commitTasks skips them unless asked
 
   // ── Debounced saving for typing ──
   // Text fields (title, notes, "waiting on") update the screen on every
@@ -605,6 +687,8 @@ export default function App() {
     return task ? saveTask(task) : Promise.resolve();
   };
   const flushPendingSaves = () => Promise.all([...pendingSavesRef.current.keys()].map(flushPendingSave));
+  // An automatic reload for a new version saves typing first
+  useEffect(() => { setBeforeReload(() => flushPendingSaves()); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Replaces state with tasks loaded from storage, keeping unsaved local edits. */
   const applyLoadedTasks = (fresh) => {
@@ -619,11 +703,13 @@ export default function App() {
   /**
    * Applies `mapper` to every task; saves and returns the ones it changed.
    * `{ debounce: true }` delays the save while the user is typing.
+   * Tasks in "Recently deleted" are left alone unless `{ includeDeleted: true }`.
    */
-  const commitTasks = (mapper, { debounce = false } = {}) => {
+  const commitTasks = (mapper, { debounce = false, includeDeleted = false } = {}) => {
     const now = Date.now();
     const changed = [];
     const next = tasksRef.current.map(t => {
+      if (t.deletedAt && !includeDeleted) return t;
       const u = mapper(t);
       if (!u || u === t) return t;
       const stamped = { ...u, updatedAt: now };
@@ -695,18 +781,43 @@ export default function App() {
     await upsertTasks([snapshot]);
   };
 
-  const removeTask = async (id, { silent = false } = {}) => {
-    const snapshot = tasksRef.current.find(t => t.id === id);
+  /** Removes a task for good, on every device. Its attachments stay in the Vault. */
+  const deleteTaskForever = async (id) => {
+    const timers = pendingSavesRef.current;
+    if (timers.has(id)) {
+      clearTimeout(timers.get(id));
+      timers.delete(id);
+    }
     await deleteTaskFromDB(id);
     tasksRef.current = tasksRef.current.filter(t => t.id !== id);
     setTasks(tasksRef.current);
-    if (selectedTaskId === id) setSelectedTaskId(null);
+    if (selectedTaskIdRef.current === id) setSelectedTaskId(null);
     // Queued even when signed out, so the cloud copy can't resurrect it later
     syncSingleTaskDelete(id, userRef.current);
-    if (snapshot && !silent) {
-      toast.info(`Deleted "${snapshot.title || 'task'}"`, {
+  };
+
+  /** Brings a task back from "Recently deleted". */
+  const restoreDeletedTask = (id) => {
+    commitTask(id, t => ({ ...t, deletedAt: null, lastInteractedAt: Date.now() }), { includeDeleted: true });
+  };
+
+  /**
+   * Deleting moves a task to "Recently deleted" (kept 30 days, synced like any
+   * other change). `permanent` skips that (used by merge, which has its own Undo).
+   */
+  const removeTask = async (id, { silent = false, permanent = false } = {}) => {
+    const snapshot = tasksRef.current.find(t => t.id === id);
+    if (!snapshot) return;
+    if (permanent || snapshot.deletedAt) {
+      await deleteTaskForever(id);
+      return;
+    }
+    if (selectedTaskIdRef.current === id) setSelectedTaskId(null);
+    commitTask(id, t => ({ ...t, deletedAt: Date.now(), pinnedAt: null }));
+    if (!silent) {
+      toast.info(`Moved "${snapshot.title || 'task'}" to Recently deleted`, {
         duration: 7000,
-        action: { label: 'Undo', onClick: () => restoreTask(snapshot) },
+        action: { label: 'Undo', onClick: () => restoreDeletedTask(id) },
       });
     }
   };
@@ -726,6 +837,20 @@ export default function App() {
     if (userRef.current) {
       syncSingleVaultUpsert(vaultItem, userRef.current);
     }
+  };
+
+  /** Adds a finished recording to a task (and the Vault). */
+  const attachVoiceMemo = async (taskId, url, duration) => {
+    const task = tasksRef.current.find(t => t.id === taskId);
+    if (!task) return;
+    const existing = task.audios?.length
+      ? task.audios
+      : (task.audioUrl ? [{ id: 'audio-legacy-' + task.id, name: 'Voice Memo', url: task.audioUrl, duration: task.audioDuration || 1, createdAt: task.createdAt || Date.now() }] : []);
+    const memo = { id: newId('audio'), name: `Voice Memo ${existing.length + 1}`, url, duration, createdAt: Date.now() };
+    const list = [...existing, memo];
+    commitTask(taskId, t => ({ ...t, audios: list, audioUrl: list[0].url, audioDuration: list[0].duration || 0, lastInteractedAt: Date.now() }));
+    await registerAssetToVault(memo, task.title);
+    toast.success(`Voice memo added to "${task.title}"`);
   };
 
   // ── Attachments that live in Google Drive until opened ──
@@ -835,14 +960,15 @@ export default function App() {
   };
 
   // Helper to determine which tasks currently reference a given asset
-  const getAssetLinkedTasks = (asset) => {
+  // (Empty URLs never match: files that are only in Google Drive have none.)
+  const getAssetLinkedTasks = (asset, list = tasks) => {
     const targetId = asset.id;
     const targetUrl = asset.url;
-    return tasks.filter(t => {
+    return list.filter(t => {
       const hasDoc = (t.documents || []).some(d => (targetId && d.id === targetId) || (targetUrl && d.url === targetUrl));
       const hasImg = (t.images || []).some(im => (targetId && im.id === targetId) || (targetUrl && im.url === targetUrl));
-      const hasAud = (t.audios || []).some(a => (targetId && a.id === targetId) || (targetUrl && a.url === targetUrl)) || (t.audioUrl && t.audioUrl === targetUrl);
-      const hasVid = t.videoLink === targetUrl || (t.videos || []).some(v => (targetId && v.id === targetId) || (targetUrl && v.url === targetUrl));
+      const hasAud = (t.audios || []).some(a => (targetId && a.id === targetId) || (targetUrl && a.url === targetUrl)) || (targetUrl && t.audioUrl === targetUrl);
+      const hasVid = (targetUrl && t.videoLink === targetUrl) || (t.videos || []).some(v => (targetId && v.id === targetId) || (targetUrl && v.url === targetUrl));
       return hasDoc || hasImg || hasAud || hasVid;
     });
   };
@@ -966,10 +1092,11 @@ export default function App() {
       return {
         ...item,
         linkedTasks: linked,
-        isUnlinked: linked.length === 0
+        // Files of tasks in "Recently deleted" still count as used, so a restore gets them back
+        isUnlinked: linked.length === 0 && getAssetLinkedTasks(item, deletedTasks).length === 0
       };
     });
-  }, [allVaultDocs, allVaultAudios, allVaultImages, allVaultVideos, tasks]);
+  }, [allVaultDocs, allVaultAudios, allVaultImages, allVaultVideos, tasks, deletedTasks]);
 
   // Filtered & Sorted Vault Items based on user selections
   const filteredAndSortedVaultItems = useMemo(() => {
@@ -1156,26 +1283,32 @@ export default function App() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Global clipboard paste for screenshots
+  // Paste screenshots / copied files anywhere; they go to the same place as a drop
   useEffect(() => {
     const handlePaste = (e) => {
-      const items = e.clipboardData?.items;
-      if (!items) return;
-
-      for (let i = 0; i < items.length; i++) {
-        if (items[i].type.indexOf('image') !== -1) {
-          const file = items[i].getAsFile();
-          if (file) {
-            // Kept binary (object URL), like picked files
-            setImagesDraft(prev => [...prev, {
-              id: newId(),
-              name: `Screenshot_${new Date().toLocaleTimeString().replace(/:/g, '-')}.png`,
-              type: file.type || 'image/png',
-              url: URL.createObjectURL(file)
-            }]);
-          }
-        }
-      }
+      if (e.defaultPrevented) return;
+      const data = e.clipboardData;
+      if (!data) return;
+      const files = Array.from(data.items || [])
+        .filter(item => item.kind === 'file')
+        .map(item => item.getAsFile())
+        .filter(Boolean);
+      if (!files.length) return;
+      // Pasting text into a field (e.g. from Word, which also puts an image on the clipboard) stays text
+      const el = e.target;
+      const inField = el?.closest?.('input, textarea, [contenteditable="true"]');
+      if (inField && data.types?.includes('text/plain')) return;
+      e.preventDefault();
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}.${pad(d.getSeconds())}`;
+      const named = files.map((f, i) => {
+        // Screenshots arrive as "image.png": give them a useful name
+        if (!/^image\.\w+$/i.test(f.name || '') && f.name) return f;
+        const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+        return new File([f], `Screenshot ${stamp}${files.length > 1 ? `-${i + 1}` : ''}.${ext}`, { type: f.type || 'image/png' });
+      });
+      dropHandlersRef.current.handle?.(named);
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
@@ -1257,17 +1390,35 @@ export default function App() {
       window.removeEventListener('drop', onDrop);
     };
   }, []);
+  // Dropped / pasted files go where you're looking: the Vault on its tab, the
+  // open task in the Workstation, otherwise the capture box on the feed.
   dropHandlersRef.current.handle = async (fileList) => {
-    if (dropTargetRef.current.activeTab === 'vault') {
-      await handleDirectVaultUpload(fileList);
-      toast.success(`Added ${fileList.length} file(s) to the Vault`);
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const tab = dropTargetRef.current.activeTab;
+    if (tab === 'vault') {
+      await handleDirectVaultUpload(files);
+      toast.success(files.length === 1 ? `Added "${files[0].name}" to the Vault` : `Added ${files.length} files to the Vault`);
       return;
     }
-    const parsed = await readFilesAsAssets(fileList);
+    const parsed = await readFilesAsAssets(files);
     const images = parsed.filter(f => f.type?.startsWith('image/'));
     const docs = parsed.filter(f => !f.type?.startsWith('image/'));
+    const openTask = tab === 'workstation' && tasksRef.current.find(t => t.id === selectedTaskIdRef.current && !t.deletedAt);
+    if (openTask) {
+      commitTask(openTask.id, t => ({
+        ...t,
+        images: [...(t.images || []), ...images],
+        documents: [...(t.documents || []), ...docs],
+        lastInteractedAt: Date.now(),
+      }));
+      for (const asset of [...images, ...docs]) await registerAssetToVault(asset, openTask.title);
+      toast.success(parsed.length === 1 ? `Attached "${parsed[0].name}" to "${openTask.title}"` : `Attached ${parsed.length} files to "${openTask.title}"`);
+      return;
+    }
     if (images.length) setImagesDraft(prev => [...prev, ...images]);
     if (docs.length) setDocsDraft(prev => [...prev, ...docs]);
+    if (tab !== 'feed') toast.info(parsed.length === 1 ? 'Added to a new task in the capture box' : `Added ${parsed.length} files to a new task in the capture box`);
     focusCapture();
   };
 
@@ -1370,7 +1521,8 @@ export default function App() {
 
     const newTask = {
       id: newId('task'),
-      title: inputText.trim() || 'Quick Capture',
+      // "#tags" typed at the end become tags instead of staying in the title
+      title: stripTrailingHashtags(inputText.trim()) || 'Quick Capture',
       description: descriptionText.trim(),
       createdAt: Date.now(),
       lastInteractedAt: Date.now(),
@@ -1384,7 +1536,7 @@ export default function App() {
       audioUrl: audioDraft ? audioDraft.url : null,
       audioDuration: audioDraft ? audioDraft.duration : 0,
       audios: newAudios,
-      tags: extractTags(inputText + ' ' + descriptionText)
+      tags: extractHashtags(inputText + '\n' + descriptionText)
     };
 
     await upsertTasks([newTask]);
@@ -1395,11 +1547,6 @@ export default function App() {
     for (const aud of newAudios) await registerAssetToVault(aud, newTask.title);
 
     resetInputs();
-  };
-
-  const extractTags = (text) => {
-    const matches = text.match(/#(\w+)/g);
-    return matches ? matches.map(m => m.slice(1).toLowerCase()) : [];
   };
 
   const resetInputs = () => {
@@ -1577,7 +1724,7 @@ export default function App() {
     if (!source || !target || sourceId === targetId) return;
 
     commitTask(targetId, () => mergeTasks(target, source));
-    await removeTask(sourceId, { silent: true });
+    await removeTask(sourceId, { silent: true, permanent: true });
     setMergeSourceId(null);
     setMergeSearch('');
     setSelectedTaskId(targetId);
@@ -1635,6 +1782,13 @@ export default function App() {
     }
   }, [tasks, scoringNow, isMainTab]);
 
+  // "Recently deleted" keeps tasks for 30 days, then removes them for good
+  useEffect(() => {
+    if (!isMainTab) return;
+    const cutoff = Date.now() - TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    deletedTasks.filter(t => t.deletedAt < cutoff).forEach(t => deleteTaskForever(t.id));
+  }, [deletedTasks, scoringNow, isMainTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Repair attachments whose id doesn't match their Vault entry (older
   // appended voice memos), so they show as linked and load on other devices.
   useEffect(() => {
@@ -1680,7 +1834,7 @@ export default function App() {
 
   // Directory Filtered Tasks
   const directoryTasks = useMemo(() => {
-    return tasks
+    return (directoryFilter === 'deleted' ? deletedTasks : tasks)
       .filter(t => {
         if (directoryFilter === 'active') return !t.completed;
         if (directoryFilter === 'completed') return t.completed;
@@ -1693,8 +1847,16 @@ export default function App() {
                (t.description && t.description.toLowerCase().includes(q)) ||
                (t.tags && t.tags.some(tag => tag.toLowerCase().includes(q)));
       })
-      .sort((a, b) => (b.lastInteractedAt || 0) - (a.lastInteractedAt || 0));
-  }, [tasks, directoryFilter, directorySearch]);
+      .sort((a, b) => (directoryFilter === 'deleted'
+        ? b.deletedAt - a.deletedAt
+        : (b.lastInteractedAt || 0) - (a.lastInteractedAt || 0)));
+  }, [tasks, deletedTasks, directoryFilter, directorySearch]);
+
+  // Leave the "Deleted" view once it's empty (and outside the feed's directory,
+  // e.g. the Workstation list, which can't open deleted tasks)
+  useEffect(() => {
+    if (directoryFilter === 'deleted' && (deletedTasks.length === 0 || activeTab !== 'feed')) setDirectoryFilter('active');
+  }, [directoryFilter, deletedTasks.length, activeTab]);
 
   // ── Keyboard: Escape closes the topmost popup; feed shortcuts on desktop ──
   const vaultPickerRef = useRef(null);
@@ -1798,10 +1960,18 @@ export default function App() {
       
       {/* ────────────────── BALANCED CLEAN HEADER ────────────────── */}
       <header className="border-b border-neutral-800 bg-black/90 backdrop-blur sticky top-0 z-50 px-4 sm:px-6 py-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
-        <div className="relative max-w-6xl mx-auto flex items-center justify-between min-h-[44px]">
+        <div className="relative max-w-[1440px] mx-auto flex items-center justify-between min-h-[44px]">
           
           {/* Left Brand container & Sync Status Indicator */}
-          <div className="flex items-center gap-2.5 z-10">
+          <div className="flex items-center gap-3 z-10 min-w-0">
+            <button
+              onClick={() => setActiveTab('feed')}
+              className="flex items-center gap-2 shrink-0 rounded-lg"
+              aria-label="Manager: go to the feed"
+            >
+              <img src="/icons/favicon.svg" alt="" className="h-7 w-7 rounded-lg" />
+              <span className="hidden sm:inline text-[15px] font-bold tracking-tight text-white">Manager</span>
+            </button>
             {user ? (
               <div className="flex items-center gap-1.5">
                 {!isOnline ? (
@@ -1829,7 +1999,7 @@ export default function App() {
                     {syncStatus === 'syncing' ? (
                       <RefreshCw size={11} className="animate-spin text-emerald-400" />
                     ) : (
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
                     )}
                     <span>{syncStatus === 'syncing' ? 'Syncing...' : 'Synced'}</span>
                   </div>
@@ -2109,6 +2279,24 @@ export default function App() {
                     </button>
                   )}
 
+                  {deletedTasks.length > 0 && (
+                    <button
+                      onClick={() => {
+                        setActiveTab('feed');
+                        setIsDirectoryOpen(true);
+                        setDirectoryFilter('deleted');
+                        setIsSettingsOpen(false);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-neutral-900 text-left text-neutral-200 hover:text-white transition"
+                    >
+                      <RotateCcw size={16} />
+                      <div>
+                        <div className="font-medium">Recently deleted <span className="text-neutral-500 tabular-nums">{deletedTasks.length}</span></div>
+                        <div className="text-xs text-neutral-400">Restore tasks deleted in the last {TRASH_RETENTION_DAYS} days</div>
+                      </div>
+                    </button>
+                  )}
+
                   <button
                     onClick={() => {
                       handleExportBackup();
@@ -2247,7 +2435,7 @@ export default function App() {
       </header>
 
       {/* ────────────────── MAIN SCREEN ────────────────── */}
-      <main className="flex-1 max-w-6xl w-full mx-auto p-3 sm:p-6 pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-6">
+      <main className={`flex-1 w-full mx-auto px-3 py-4 sm:p-6 pb-[calc(6rem+env(safe-area-inset-bottom))] sm:pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-8 ${activeTab === 'workstation' ? 'max-w-[1440px]' : 'max-w-6xl'}`}>
 
         {/* ═══════════ TAB 1: TASK FEED ═══════════ */}
         {activeTab === 'feed' && (
@@ -2257,7 +2445,7 @@ export default function App() {
             <div className="flex-1 min-w-0 flex flex-col gap-6 w-full">
 
               {/* Complete Input Box */}
-              <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-5 shadow-lg flex flex-col gap-3">
+              <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-3.5 sm:p-5 flex flex-col gap-3">
                 
                 {/* Append Banner if active */}
                 {appendTaskId && (
@@ -2420,8 +2608,8 @@ export default function App() {
                 )}
 
                 {/* Input Action Toolbar */}
-                <div className="flex items-center justify-between pt-2">
-                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
                     
                     {/* Voice Memo Button */}
                     <button 
@@ -2430,7 +2618,7 @@ export default function App() {
                         else startRecording();
                       }}
                       title="Record Voice Memo"
-                      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition ${
+                      className={`h-9 min-w-9 flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-xs font-medium border transition ${
                         isRecording 
                           ? 'bg-red-500/20 text-red-400 border-red-500/30' 
                           : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
@@ -2444,7 +2632,8 @@ export default function App() {
                     <button 
                       onClick={() => imageInputRef.current?.click()}
                       title="Attach image or paste screenshot (Ctrl+V)"
-                      className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white text-xs font-medium border border-neutral-800 transition"
+                      aria-label="Attach image"
+                      className="h-9 min-w-9 flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white text-xs font-medium border border-neutral-800 transition"
                     >
                       <ImageIcon size={15} />
                       <span className="hidden sm:inline">Image</span>
@@ -2462,7 +2651,8 @@ export default function App() {
                     <button 
                       onClick={() => docInputRef.current?.click()}
                       title="Attach document or PDF"
-                      className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white text-xs font-medium border border-neutral-800 transition"
+                      aria-label="Attach document"
+                      className="h-9 min-w-9 flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white text-xs font-medium border border-neutral-800 transition"
                     >
                       <Paperclip size={15} />
                       <span className="hidden sm:inline">Document</span>
@@ -2480,7 +2670,9 @@ export default function App() {
                     <button 
                       onClick={() => setShowAdvancedInputs(!showAdvancedInputs)}
                       title="Add details or checklist"
-                      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition ${
+                      aria-label="Details"
+                      aria-pressed={showAdvancedInputs}
+                      className={`h-9 min-w-9 flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-xs font-medium border transition ${
                         showAdvancedInputs 
                           ? 'bg-neutral-800 text-white border-neutral-700' 
                           : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
@@ -2495,7 +2687,8 @@ export default function App() {
                       <button 
                         onClick={() => setShowAppendPicker(!showAppendPicker)}
                         title="Append note to an existing task"
-                        className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-medium border transition ${
+                        aria-label="Append to a task"
+                        className={`h-9 min-w-9 flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-xs font-medium border transition ${
                           appendTaskId 
                             ? 'bg-white text-black border-white' 
                             : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-400 hover:text-white border-neutral-800'
@@ -2536,7 +2729,8 @@ export default function App() {
                   {/* Centered, Premium Add Button */}
                   <button 
                     onClick={handleCreateTask}
-                    className="px-6 py-2.5 bg-white text-black font-semibold text-sm rounded-xl shadow-lg hover:bg-neutral-200 active:scale-95 transition-all flex items-center justify-center gap-2"
+                    disabled={!inputText.trim() && !audioDraft && imagesDraft.length === 0 && docsDraft.length === 0 && !videoLinkDraft.trim()}
+                    className="h-9 shrink-0 px-4 sm:px-5 bg-white text-black font-semibold text-sm rounded-xl hover:bg-neutral-200 active:scale-95 transition-all flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:active:scale-100 disabled:hover:bg-white disabled:cursor-default"
                   >
                     <Plus size={16} />
                     <span>{appendTaskId ? "Append" : "Add"}</span>
@@ -2561,131 +2755,50 @@ export default function App() {
                     leftLabel="Tomorrow"
                   >
                   <article
-                    className={`bg-neutral-950 border rounded-2xl p-4 sm:p-5 transition flex gap-3 sm:gap-3.5 items-start group shadow-sm ${
+                    className={`relative bg-neutral-950 border rounded-2xl p-4 sm:p-5 transition flex gap-3 sm:gap-3.5 items-start ${
                       pinned ? 'border-neutral-600' : 'border-neutral-800 hover:border-neutral-700'
                     } ${completing ? 'card-completing' : ''}`}
                   >
-                    {/* Left rail: Demote + Pin */}
-                    <div className="flex flex-col gap-1.5 self-start">
-                      <button
-                        onClick={() => handleDownvote(task.id)}
-                        title="Demote / Lower in feed"
-                        aria-label="Demote"
-                        className="p-2.5 sm:p-2 rounded-xl bg-black border border-neutral-800 hover:border-neutral-700 text-neutral-400 hover:text-white transition flex items-center justify-center"
-                      >
-                        <ArrowDown size={16} />
-                      </button>
-                      <button
-                        onClick={() => handleTogglePin(task.id)}
-                        title={pinned ? 'Unpin' : 'Pin to top of feed'}
-                        aria-label={pinned ? 'Unpin' : 'Pin'}
-                        aria-pressed={pinned}
-                        className={`p-2.5 sm:p-2 rounded-xl border transition flex items-center justify-center ${
-                          pinned
-                            ? 'bg-white text-black border-white'
-                            : 'bg-black border-neutral-800 hover:border-neutral-700 text-neutral-400 hover:text-white'
-                        }`}
-                      >
-                        {pinned ? <PinOff size={16} /> : <Pin size={16} />}
-                      </button>
-                    </div>
+                    {/* Complete: round check, like a to-do list */}
+                    <button
+                      onClick={() => handleToggleComplete(task.id, { animate: true })}
+                      title="Mark complete (X)"
+                      aria-label={`Mark "${task.title}" complete`}
+                      className={`mt-0.5 shrink-0 h-6 w-6 rounded-full border-[1.5px] flex items-center justify-center transition ${
+                        completing
+                          ? 'bg-emerald-500 border-emerald-500 text-black'
+                          : 'border-neutral-600 text-transparent hover:border-emerald-400 hover:text-emerald-400 hover:bg-emerald-400/10'
+                      }`}
+                    >
+                      <Check size={13} strokeWidth={3} />
+                    </button>
 
-                    {/* Card Main Body */}
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-center gap-2 flex-wrap text-xs text-neutral-400 pt-1">
-                          <span>{formatTimeAgo(task.createdAt)}</span>
-                          {pinned && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-white">
-                              <Pin size={11} /> Pinned
-                            </span>
-                          )}
-                          {task.state === TASK_STATES.milestone && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-300">
-                              <Target size={11} /> Milestone
-                            </span>
-                          )}
-                          {task.repeat && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-violet-300">
-                              <Repeat size={11} /> {repeatBadge(task.repeat)}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1 sm:gap-1.5">
-                          <button
-                            onClick={(e) => {
-                              const anchorEl = e.currentTarget;
-                              setSnoozeMenu(prev => (prev?.taskId === task.id ? null : { taskId: task.id, anchorEl }));
-                            }}
-                            title="Snooze"
-                            aria-label="Snooze"
-                            aria-haspopup="menu"
-                            aria-expanded={snoozeMenu?.taskId === task.id}
-                            className={`p-2.5 sm:p-1.5 rounded-lg hover:bg-neutral-900 transition ${snoozeMenu?.taskId === task.id ? 'text-white bg-neutral-900' : 'text-neutral-400 hover:text-white'}`}
-                          >
-                            <Clock size={16} />
-                          </button>
-                          <button
-                            onClick={() => {
-                              setSelectedTaskId(task.id);
-                              setActiveTab('workstation');
-                            }}
-                            title="Inspect in Workstation"
-                            aria-label="Open in Workstation"
-                            className="p-2.5 sm:p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-900 transition"
-                          >
-                            <Eye size={16} />
-                          </button>
-                          <button
-                            onClick={() => handleToggleComplete(task.id, { animate: true })}
-                            title="Mark Complete"
-                            aria-label="Mark complete"
-                            className={`p-2.5 sm:p-1.5 rounded-lg hover:bg-neutral-900 transition ${completing ? 'text-emerald-400' : 'text-neutral-400 hover:text-white'}`}
-                          >
-                            <CheckCircle2 size={18} />
-                          </button>
-                        </div>
-                      </div>
-
-                      <h3 className="text-lg font-bold text-white mt-1 leading-snug">
+                      <h3 className="text-[17px] sm:text-lg font-semibold text-white leading-snug break-words">
                         {task.title}
                       </h3>
 
                       {task.description && (
-                        <p className="text-sm text-neutral-400 mt-1.5 line-clamp-3 leading-relaxed whitespace-pre-wrap">
-                          {task.description}
-                        </p>
+                        <NotesPreview text={task.description} className="mt-1.5" />
                       )}
 
-                      {/* YouTube Embed Player */}
+                      {/* Video */}
                       {task.videoLink && getYouTubeId(task.videoLink) && (
-                        <div className="mt-3 rounded-xl overflow-hidden aspect-video border border-neutral-800 bg-black">
-                          <iframe 
-                            src={`https://www.youtube.com/embed/${getYouTubeId(task.videoLink)}`}
-                            title="Video"
-                            className="w-full h-full"
-                            allowFullScreen
-                          />
-                        </div>
+                        <YouTubeEmbed videoId={getYouTubeId(task.videoLink)} title={task.title} className="mt-3" />
+                      )}
+                      {task.videoLink && !getYouTubeId(task.videoLink) && safeHref(task.videoLink) && (
+                        <a
+                          href={safeHref(task.videoLink)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-3 inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-neutral-900 border border-neutral-800 text-xs text-neutral-300 hover:text-white hover:border-neutral-700 transition"
+                        >
+                          <Video size={13} />
+                          <span>Open video</span>
+                        </a>
                       )}
 
-                      {/* Other Video Link */}
-                      {task.videoLink && !getYouTubeId(task.videoLink) && (
-                        <div className="mt-2.5">
-                          <a 
-                            href={task.videoLink} 
-                            target="_blank" 
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-900 border border-neutral-800 text-xs text-neutral-300 hover:text-white underline"
-                          >
-                            <Video size={13} />
-                            <span>Open Video Link</span>
-                          </a>
-                        </div>
-                      )}
-
-                      {/* Working Audio Waveform Player / Audio Memos */}
+                      {/* Voice memos */}
                       {((task.audios && task.audios.length > 0) || task.audioUrl) && (() => {
                         const feedAudios = (task.audios && task.audios.length > 0)
                           ? task.audios
@@ -2705,75 +2818,74 @@ export default function App() {
                         );
                       })()}
 
-                      {/* Real Image Thumbnails in Feed */}
+                      {/* Images: one wide image, or an even grid */}
                       {task.images && task.images.length > 0 && (
-                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 mt-3">
-                          {task.images.map((img, idx) => (assetUrl(img) ? (
-                            <img
-                              key={idx}
-                              src={assetUrl(img)}
-                              alt={img.name}
-                              loading="lazy"
-                              onClick={() => openInStudio({ ...img, type: 'image' })}
-                              className="h-28 w-full object-cover rounded-xl border border-neutral-800 hover:border-neutral-600 cursor-pointer transition"
-                            />
-                          ) : (
-                            <CloudFilePlaceholder key={idx} name={img.name} onOpen={() => openInStudio({ ...img, type: 'image' })} className="h-28 w-full" />
-                          )))}
+                        <div className={`grid gap-2 mt-3 ${task.images.length === 1 ? 'grid-cols-1 max-w-[320px]' : task.images.length === 2 ? 'grid-cols-2' : 'grid-cols-3'}`}>
+                          {task.images.slice(0, 6).map((img, idx) => {
+                            const hidden = idx === 5 && task.images.length > 6 ? task.images.length - 6 : 0;
+                            const open = () => openInStudio({ ...img, type: 'image' });
+                            return assetUrl(img) ? (
+                              <button
+                                key={img.id || idx}
+                                type="button"
+                                onClick={open}
+                                aria-label={`Open image ${img.name || ''}`}
+                                className={`relative block w-full overflow-hidden rounded-xl border border-neutral-800 hover:border-neutral-600 transition ${task.images.length === 1 ? 'aspect-[16/10]' : 'aspect-square'}`}
+                              >
+                                <img src={assetUrl(img)} alt={img.name || ''} loading="lazy" className="absolute inset-0 h-full w-full object-cover" />
+                                {hidden > 0 && (
+                                  <span className="absolute inset-0 bg-black/60 flex items-center justify-center text-white text-sm font-semibold">+{hidden + 1}</span>
+                                )}
+                              </button>
+                            ) : (
+                              <CloudFilePlaceholder key={img.id || idx} name={img.name} onOpen={open} className={`w-full ${task.images.length === 1 ? 'aspect-[16/10]' : 'aspect-square'}`} />
+                            );
+                          })}
                         </div>
                       )}
 
-                      {/* Document Attachments */}
+                      {/* Documents */}
                       {task.documents && task.documents.length > 0 && (
-                        <div className="flex items-center gap-2 mt-2.5 flex-wrap">
+                        <div className="flex items-center gap-2 mt-3 flex-wrap">
                           {task.documents.map((doc, idx) => (
-                            <div 
-                              key={idx}
+                            <button
+                              key={doc.id || idx}
+                              type="button"
                               onClick={() => openInStudio(doc)}
-                              className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-neutral-900 border border-neutral-800 hover:border-neutral-700 text-neutral-200 hover:text-white text-xs font-medium cursor-pointer transition"
+                              title={doc.name}
+                              className="inline-flex items-center gap-2 h-8 px-3 rounded-lg bg-neutral-900 border border-neutral-800 hover:border-neutral-700 text-neutral-300 hover:text-white text-xs font-medium transition max-w-full"
                             >
-                              <Paperclip size={13} />
-                              <span className="truncate max-w-[140px]">{doc.name}</span>
-                            </div>
+                              <FileText size={13} className="shrink-0 text-neutral-500" />
+                              <span className="truncate max-w-[200px]">{doc.name}</span>
+                            </button>
                           ))}
                         </div>
                       )}
 
-                      {/* Tags */}
-                      {task.tags && task.tags.length > 0 && (
-                        <div className="flex items-center gap-1.5 mt-2.5 flex-wrap">
-                          {task.tags.map((t) => (
-                            <span key={t} className="text-xs text-neutral-400 bg-neutral-900 px-2 py-0.5 rounded-md border border-neutral-800">
-                              #{t}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* Inline steps: for phased tasks only the current phase is surfaced */}
+                      {/* Steps: for phased tasks only the current phase is surfaced */}
                       {(() => {
                         const { steps, activePhase } = getFeedSteps(task);
                         if (steps.length === 0) return null;
                         const done = steps.filter(s => s.done).length;
                         return (
-                          <div className="mt-3.5 pt-3 border-t border-neutral-800/80 space-y-1">
+                          <div className="mt-3.5 pt-3 border-t border-neutral-800/80">
                             {activePhase && (
-                              <div className="flex items-center justify-between text-[11px] text-neutral-500 mb-1.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-500 mb-1">
                                 <span className="font-semibold uppercase tracking-wider truncate">
                                   Phase {activePhase.index + 1}/{activePhase.total} · {activePhase.phase.name}
                                 </span>
-                                <span className="font-mono shrink-0 ml-2">{done}/{steps.length}</span>
+                                <span className="tabular-nums shrink-0">{done}/{steps.length}</span>
                               </div>
                             )}
                             {steps.map((sub) => (
-                              <label key={sub.id} className="flex items-center gap-3 text-sm text-neutral-300 py-1 cursor-pointer">
+                              <label key={sub.id} className="flex items-center gap-3 text-sm text-neutral-300 py-1.5 cursor-pointer">
                                 <input
                                   type="checkbox"
                                   checked={!!sub.done}
                                   onChange={() => handleToggleSubtask(task.id, sub.id)}
-                                  className="h-5 w-5 sm:h-4 sm:w-4 shrink-0 rounded border-neutral-700 bg-black text-white cursor-pointer"
+                                  className="check"
                                 />
-                                <span className={sub.done ? 'line-through text-neutral-500' : ''}>
+                                <span className={`min-w-0 break-words ${sub.done ? 'line-through text-neutral-500' : ''}`}>
                                   {sub.title}
                                 </span>
                               </label>
@@ -2782,6 +2894,76 @@ export default function App() {
                         );
                       })()}
 
+                      {/* Footer: when / labels on the left, actions on the right */}
+                      <div className="mt-3 -mb-1.5 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-x-2 gap-y-1 flex-wrap min-w-0 text-xs text-neutral-500">
+                          <span className="whitespace-nowrap">{formatTimeAgo(task.createdAt)}</span>
+                          {pinned && (
+                            <span className="inline-flex items-center gap-1 text-neutral-300 font-medium">
+                              <Pin size={11} /> Pinned
+                            </span>
+                          )}
+                          {task.state === TASK_STATES.milestone && (
+                            <span className="inline-flex items-center gap-1 text-amber-300 font-medium">
+                              <Target size={11} /> Milestone
+                            </span>
+                          )}
+                          {task.repeat && (
+                            <span className="inline-flex items-center gap-1 text-violet-300 font-medium">
+                              <Repeat size={11} /> {repeatBadge(task.repeat)}
+                            </span>
+                          )}
+                          {(task.tags || []).map((t) => (
+                            <span key={t} className="text-neutral-400 bg-neutral-900 px-1.5 py-0.5 rounded-md border border-neutral-800 leading-none">
+                              #{t}
+                            </span>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center shrink-0 -mr-2">
+                          <button
+                            onClick={() => handleTogglePin(task.id)}
+                            title={pinned ? 'Unpin (P)' : 'Pin to top of feed (P)'}
+                            aria-label={pinned ? 'Unpin' : 'Pin'}
+                            aria-pressed={pinned}
+                            className={`h-9 w-9 sm:h-8 sm:w-8 rounded-lg flex items-center justify-center transition hover:bg-neutral-900 ${pinned ? 'text-white' : 'text-neutral-500 hover:text-white'}`}
+                          >
+                            {pinned ? <PinOff size={16} /> : <Pin size={16} />}
+                          </button>
+                          <button
+                            onClick={() => handleDownvote(task.id)}
+                            title="Demote: show it less often (D)"
+                            aria-label="Demote"
+                            className="h-9 w-9 sm:h-8 sm:w-8 rounded-lg flex items-center justify-center text-neutral-500 hover:text-white hover:bg-neutral-900 transition"
+                          >
+                            <ArrowDown size={16} />
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              const anchorEl = e.currentTarget;
+                              setSnoozeMenu(prev => (prev?.taskId === task.id ? null : { taskId: task.id, anchorEl }));
+                            }}
+                            title="Snooze (S)"
+                            aria-label="Snooze"
+                            aria-haspopup="menu"
+                            aria-expanded={snoozeMenu?.taskId === task.id}
+                            className={`h-9 w-9 sm:h-8 sm:w-8 rounded-lg flex items-center justify-center transition hover:bg-neutral-900 ${snoozeMenu?.taskId === task.id ? 'text-white bg-neutral-900' : 'text-neutral-500 hover:text-white'}`}
+                          >
+                            <Clock size={16} />
+                          </button>
+                          <button
+                            onClick={() => {
+                              setSelectedTaskId(task.id);
+                              setActiveTab('workstation');
+                            }}
+                            title="Open in Workstation (E)"
+                            aria-label="Open in Workstation"
+                            className="h-9 w-9 sm:h-8 sm:w-8 rounded-lg flex items-center justify-center text-neutral-500 hover:text-white hover:bg-neutral-900 transition"
+                          >
+                            <ChevronRight size={18} />
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   </article>
                   </SwipeableCard>
@@ -2837,9 +3019,11 @@ export default function App() {
                 {/* Draggable Vertical Splitter Divider */}
                 <div 
                   onMouseDown={handleFeedDirectoryResizeStart}
-                  className="w-1.5 hover:w-2 bg-neutral-800 hover:bg-neutral-600 active:bg-white cursor-col-resize rounded-full self-stretch select-none transition-all hidden lg:block shrink-0"
+                  className="group/split -mx-2 w-4 cursor-col-resize self-stretch select-none hidden lg:flex justify-center shrink-0"
                   title="Drag to resize directory column width"
-                />
+                >
+                  <span className="w-px h-full rounded-full bg-transparent group-hover/split:bg-neutral-600 group-active/split:bg-white transition" />
+                </div>
 
                 <div style={{ '--dir-w': `${feedDirectoryWidth}px` }} className="shrink-0 flex flex-col gap-4 w-full lg:w-[var(--dir-w)] max-w-full">
                   <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-5 flex flex-col gap-3.5 lg:sticky lg:top-20">
@@ -2857,39 +3041,87 @@ export default function App() {
                     </div>
 
                     {/* Filter Tabs */}
-                    <div className="flex items-center gap-1.5 bg-black p-1 rounded-xl border border-neutral-800 text-xs">
-                      <button 
-                        onClick={() => setDirectoryFilter('active')}
-                        className={`flex-1 py-1.5 rounded-lg font-medium transition ${
-                          directoryFilter === 'active' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
-                        }`}
-                      >
-                        Active ({activeTasks.length})
-                      </button>
-                      <button 
-                        onClick={() => setDirectoryFilter('completed')}
-                        className={`flex-1 py-1.5 rounded-lg font-medium transition ${
-                          directoryFilter === 'completed' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
-                        }`}
-                      >
-                        Done ({tasks.filter(t => t.completed).length})
-                      </button>
-                      <button 
-                        onClick={() => setDirectoryFilter('all')}
-                        className={`flex-1 py-1.5 rounded-lg font-medium transition ${
-                          directoryFilter === 'all' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
-                        }`}
-                      >
-                        All ({tasks.length})
-                      </button>
+                    <div className="flex items-center gap-1 bg-black p-1 rounded-xl border border-neutral-800 text-xs" role="tablist" aria-label="Show tasks">
+                      {[
+                        { key: 'active', label: 'Active', count: activeTasks.length },
+                        { key: 'completed', label: 'Done', count: tasks.length - activeTasks.length },
+                        { key: 'all', label: 'All', count: tasks.length },
+                        ...(deletedTasks.length ? [{ key: 'deleted', label: 'Deleted', count: deletedTasks.length }] : []),
+                      ].map(f => (
+                        <button
+                          key={f.key}
+                          role="tab"
+                          aria-selected={directoryFilter === f.key}
+                          onClick={() => setDirectoryFilter(f.key)}
+                          className={`flex-1 min-w-0 py-1.5 px-1 rounded-lg font-medium transition inline-flex items-center justify-center gap-1.5 ${
+                            directoryFilter === f.key ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-white'
+                          }`}
+                        >
+                          <span className="truncate">{f.label}</span>
+                          <span className={`tabular-nums text-[10px] ${directoryFilter === f.key ? 'text-neutral-400' : 'text-neutral-600'}`}>{f.count}</span>
+                        </button>
+                      ))}
                     </div>
 
+                    {directoryFilter === 'deleted' && (
+                      <div className="flex items-center justify-between gap-3 text-[11px] text-neutral-500 px-0.5">
+                        <span>Kept for {TRASH_RETENTION_DAYS} days, then removed for good.</span>
+                        <ConfirmDeleteButton
+                          onConfirm={async () => {
+                            const ids = deletedTasks.map(t => t.id);
+                            for (const id of ids) await deleteTaskForever(id);
+                            toast.success(`Removed ${ids.length} task${ids.length === 1 ? '' : 's'} for good`);
+                          }}
+                          showText
+                          defaultText="Empty"
+                          confirmText="Delete all?"
+                          title="Delete all of these for good"
+                          confirmTitle="Tap the tick to delete them for good"
+                          className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-800 text-neutral-400 hover:text-red-400 hover:border-red-500/40 transition"
+                          confirmClassName="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-600 text-white transition"
+                          iconSize={12}
+                        />
+                      </div>
+                    )}
+
                     {/* Task List */}
-                    <div className="flex flex-col gap-2 lg:max-h-[550px] lg:overflow-y-auto pr-1">
-                      {directoryTasks.map((t) => (
+                    <div className="flex flex-col gap-2 lg:max-h-[calc(100vh-15rem)] lg:overflow-y-auto pr-1 -mr-1">
+                      {directoryFilter === 'deleted' && directoryTasks.map((t) => {
+                        const daysLeft = Math.max(0, Math.ceil((t.deletedAt + TRASH_RETENTION_DAYS * 86400000 - Date.now()) / 86400000));
+                        return (
+                          <div key={t.id} className="bg-black border border-neutral-800/80 rounded-xl p-3 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <h4 className="text-sm font-semibold truncate text-neutral-300">{t.title}</h4>
+                              <p className="mt-1 text-[11px] text-neutral-500">
+                                Deleted {formatTimeAgo(t.deletedAt).toLowerCase()} ·{daysLeft === 0 ? 'removed today' : `removed in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                onClick={() => {
+                                  restoreDeletedTask(t.id);
+                                  toast.success(`Restored "${t.title}"`);
+                                }}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-neutral-800 text-xs font-medium text-neutral-200 hover:text-white hover:border-neutral-600 transition"
+                              >
+                                <RotateCcw size={13} /> Restore
+                              </button>
+                              <ConfirmDeleteButton
+                                onConfirm={() => deleteTaskForever(t.id)}
+                                title="Delete for good"
+                                confirmTitle="Tap the tick to delete for good"
+                                className="p-2 rounded-lg hover:bg-neutral-900 text-neutral-500 hover:text-red-400 transition"
+                                confirmClassName="p-2 rounded-lg bg-red-600 text-white transition"
+                                iconSize={14}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {directoryFilter !== 'deleted' && directoryTasks.map((t) => (
                         <div 
                           key={t.id}
-                          className="bg-black border border-neutral-800/80 hover:border-neutral-700 rounded-xl p-3 flex items-start justify-between gap-3 transition group"
+                          className="bg-black border border-neutral-800/80 hover:border-neutral-700 rounded-xl p-3 min-h-[60px] flex items-start justify-between gap-2 transition group"
                         >
                           <div className="flex items-start gap-2.5 min-w-0">
                             <button
@@ -2927,7 +3159,7 @@ export default function App() {
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-0.5 sm:gap-1 sm:opacity-80 sm:group-hover:opacity-100">
+                          <div className="flex items-center gap-0.5 shrink-0 [@media(pointer:fine)]:hidden group-hover:!flex group-focus-within:!flex">
                             {!t.completed && (
                               <button
                                 onClick={() => handleTogglePin(t.id)}
@@ -2985,45 +3217,20 @@ export default function App() {
 
         {/* ═══════════ TAB 2: WORKSTATION VIEW (DEEP STUDIO) ═══════════ */}
         {activeTab === 'workstation' && (
-          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-3 sm:p-6 lg:min-h-[720px] flex flex-col gap-4 sm:gap-5 shadow-2xl">
+          <div className="flex flex-col gap-3 sm:gap-4">
 
-            {/* Top Bar inside Workstation (Clean, No Redundant Headings) */}
-            <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
-              {/* Phones: list ⇄ detail navigation */}
-              <div className="lg:hidden">
-                {selectedTaskId ? (
-                  <button
-                    onClick={() => setSelectedTaskId(null)}
-                    className="flex items-center gap-1 pl-1.5 pr-3 py-2 rounded-xl text-sm font-semibold text-neutral-300 hover:text-white hover:bg-neutral-900 transition"
-                  >
-                    <ChevronLeft size={18} />
-                    <span>All tasks</span>
-                  </button>
-                ) : (
-                  <span className="px-1 text-sm font-semibold text-white">Tasks ({directoryTasks.length})</span>
-                )}
+            {/* Phones: list ⇄ detail navigation (desktop shows both side by side) */}
+            {selectedTaskId && (
+              <div className="lg:hidden -mt-1">
+                <button
+                  onClick={() => setSelectedTaskId(null)}
+                  className="flex items-center gap-1 -ml-1.5 pl-1 pr-3 h-9 rounded-xl text-sm font-semibold text-neutral-300 hover:text-white hover:bg-neutral-900 transition"
+                >
+                  <ChevronLeft size={18} />
+                  <span>All tasks</span>
+                </button>
               </div>
-
-              <button
-                onClick={() => setIsWorkstationSidebarOpen(!isWorkstationSidebarOpen)}
-                className={`hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
-                  isWorkstationSidebarOpen 
-                    ? 'bg-neutral-800 text-white border-neutral-700' 
-                    : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-400 hover:text-white border-neutral-800'
-                }`}
-              >
-                {isWorkstationSidebarOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
-                <span>Tasks ({tasks.length})</span>
-              </button>
-
-              <button
-                onClick={() => setActiveTab('feed')}
-                className="hidden lg:block px-4 py-1.5 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 rounded-xl text-xs sm:text-sm font-semibold transition"
-              >
-                Back to Feed
-              </button>
-            </div>
-
+            )}
             {/* Main Workstation Layout (Resizable Columns & Dynamic Splitters) */}
             <div className="flex flex-col lg:flex-row gap-4 flex-1 items-start w-full">
               
@@ -3034,19 +3241,29 @@ export default function App() {
                       Desktop: shown unless collapsed with the "Tasks" toggle. */}
                   <div
                     style={{ '--sidebar-w': `${workstationSidebarWidth}px` }}
-                    className={`${selectedTaskId ? 'hidden lg:flex' : 'flex'} ${!isWorkstationSidebarOpen ? 'lg:hidden' : ''} w-full lg:w-[var(--sidebar-w)] shrink-0 bg-black border border-neutral-800 rounded-xl p-3 flex-col gap-2.5 lg:sticky lg:top-20 lg:max-h-[640px]`}
+                    className={`${selectedTaskId ? 'hidden lg:flex' : 'flex'} ${!isWorkstationSidebarOpen ? 'lg:hidden' : ''} w-full lg:w-[var(--sidebar-w)] shrink-0 bg-neutral-950 border border-neutral-800 rounded-2xl p-3 flex-col gap-2.5 lg:sticky lg:top-[5.5rem] lg:max-h-[calc(100vh-7.5rem)]`}
                   >
                   
-                  {/* Task search (no redundant heading) */}
-                  <div className="relative">
-                    <Search size={14} className="absolute left-3 top-2.5 text-neutral-500" />
+                  {/* Task search + collapse (desktop) */}
+                  <div className="flex items-center gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
                     <input 
                       type="text" 
                       value={directorySearch}
                       onChange={(e) => setDirectorySearch(e.target.value)}
-                      placeholder="Search tasks..."
-                      className="w-full bg-neutral-950 text-white placeholder-neutral-500 text-xs pl-8 pr-3 py-2 rounded-lg border border-neutral-800 focus:outline-none focus:border-white transition"
+                      placeholder="Search tasks…"
+                      className="w-full h-9 bg-black text-white placeholder-neutral-500 text-[13px] pl-8 pr-3 rounded-lg border border-neutral-800 focus:outline-none focus:border-neutral-500 transition"
                     />
+                  </div>
+                  <button
+                    onClick={() => setIsWorkstationSidebarOpen(false)}
+                    title="Hide task list"
+                    aria-label="Hide task list"
+                    className="hidden lg:flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-neutral-800 text-neutral-500 hover:text-white hover:border-neutral-600 transition"
+                  >
+                    <PanelLeftClose size={16} />
+                  </button>
                   </div>
 
                   {/* Filter chips */}
@@ -3078,7 +3295,7 @@ export default function App() {
                   </div>
 
                   {/* Task List */}
-                  <div className="flex flex-col gap-1.5 lg:overflow-y-auto lg:max-h-[480px] pr-1">
+                  <div className="flex flex-col gap-1.5 lg:overflow-y-auto lg:flex-1 lg:min-h-0 pr-1 -mr-1">
                     {directoryTasks.map(t => {
                       const isSelected = selectedTaskId === t.id;
                       const tSteps = (t.phases && t.phases.length > 0)
@@ -3094,17 +3311,17 @@ export default function App() {
                             setSelectedTaskId(t.id);
                             window.scrollTo({ top: 0 });
                           }}
-                          className={`text-left p-3 lg:p-2.5 rounded-lg border transition flex flex-col gap-1 ${
+                          className={`text-left px-3 py-2.5 rounded-xl border transition flex flex-col gap-1 ${
                             isSelected 
-                              ? 'bg-neutral-900 border-white text-white shadow-sm' 
-                              : 'bg-neutral-950/70 border-neutral-800/80 hover:border-neutral-700 text-neutral-300'
+                              ? 'bg-neutral-900 border-neutral-500 text-white' 
+                              : 'bg-transparent border-transparent hover:bg-neutral-900/60 text-neutral-300'
                           }`}
                         >
-                          <span className={`text-xs font-semibold truncate ${t.completed ? 'line-through text-neutral-500' : ''}`}>
+                          <span className={`text-[13px] font-medium truncate ${t.completed ? 'line-through text-neutral-500' : ''}`}>
                             {t.title}
                           </span>
 
-                          <div className="flex items-center justify-between text-[10px] text-neutral-500">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-500">
                             <span className="flex items-center gap-1.5">
                               {formatTimeAgo(t.createdAt)}
                               {isPinned(t) && !t.completed && <Pin size={10} className="text-white" />}
@@ -3112,7 +3329,7 @@ export default function App() {
                               {t.state === TASK_STATES.milestone && <Target size={10} className="text-amber-300" />}
                             </span>
                             {totalSteps > 0 && (
-                              <span className="font-mono">{doneSteps}/{totalSteps} steps</span>
+                              <span className="tabular-nums shrink-0">{doneSteps}/{totalSteps}</span>
                             )}
                           </div>
                         </button>
@@ -3130,9 +3347,11 @@ export default function App() {
                 {/* Draggable Vertical Splitter Handle */}
                 <div
                   onMouseDown={handleSidebarResizeStart}
-                  className={`w-1.5 hover:w-2 bg-neutral-800 hover:bg-neutral-600 active:bg-white cursor-col-resize rounded-full self-stretch select-none transition-all hidden shrink-0 ${isWorkstationSidebarOpen ? 'lg:block' : ''}`}
+                  className={`group/split -mx-2 w-4 cursor-col-resize self-stretch select-none hidden shrink-0 ${isWorkstationSidebarOpen ? 'lg:flex' : ''} justify-center`}
                   title="Drag to resize task sidebar"
-                />
+                >
+                  <span className="w-px h-full rounded-full bg-transparent group-hover/split:bg-neutral-600 group-active/split:bg-white transition" />
+                </div>
               </>
             )}
 
@@ -3183,39 +3402,59 @@ export default function App() {
                   };
 
                   return (
-                    <div className="flex-1 min-w-0 grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+                    <div className="flex-1 min-w-0 grid grid-cols-1 xl:grid-cols-12 gap-4 items-start w-full">
                       
                       {/* CENTER: ACTION & PHASED ROADMAPS */}
-                      <div className="xl:col-span-7 bg-black border border-neutral-800 rounded-xl p-4 sm:p-5 flex flex-col gap-5 shadow-sm">
+                      <div className="xl:col-span-7 min-w-0 bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-6 flex flex-col gap-5">
                         
-                        {/* Task Title & Mark Done Button on the Top Right */}
-                        <div className="flex items-center justify-between gap-3 border-b border-neutral-800/80 pb-3 flex-wrap sm:flex-nowrap">
-                          
-                          {/* Clear, Prominent Editable Task Name Container */}
-                          <div className="flex-1 flex items-center gap-2.5 bg-neutral-950 hover:bg-neutral-900 focus-within:bg-neutral-900 border border-neutral-800 hover:border-neutral-700 focus-within:border-white rounded-xl px-3.5 py-2 transition group shadow-sm min-w-[240px]">
-                            <Pencil size={16} className="text-neutral-500 group-hover:text-white group-focus-within:text-white shrink-0 transition" />
-                            <input 
-                              type="text" 
+                        {/* Title, then actions (they wrap instead of being cut off) */}
+                        <div className="flex flex-col gap-3">
+                          <div className="flex items-start gap-2">
+                            {!isWorkstationSidebarOpen && (
+                              <button
+                                onClick={() => setIsWorkstationSidebarOpen(true)}
+                                title="Show task list"
+                                aria-label="Show task list"
+                                className="hidden lg:flex mt-1 h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-neutral-800 text-neutral-500 hover:text-white hover:border-neutral-600 transition"
+                              >
+                                <PanelLeftOpen size={16} />
+                              </button>
+                            )}
+                            <AutoGrowTextarea
                               value={current.title}
-                              onChange={(e) => updateCurrentTask({ title: e.target.value }, { debounce: true })}
+                              onChange={(title) => updateCurrentTask({ title }, { debounce: true })}
                               onBlur={() => flushPendingSaves()}
-                              placeholder="Task Name (click to edit)..."
-                              className="w-full bg-transparent text-lg sm:text-xl font-bold text-white placeholder-neutral-500 focus:outline-none"
+                              placeholder="Task name"
+                              aria-label="Task name"
+                              className={`flex-1 min-w-0 -mx-2 px-2 py-1 rounded-lg bg-transparent hover:bg-neutral-900/60 focus:bg-neutral-900 text-xl sm:text-2xl font-bold leading-snug text-white placeholder-neutral-600 focus:outline-none transition ${current.completed ? 'line-through decoration-neutral-600' : ''}`}
                             />
                           </div>
 
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <button
+                              onClick={() => handleToggleComplete(current.id)}
+                              className={`h-9 flex items-center gap-1.5 px-3.5 rounded-xl text-[13px] font-semibold border transition ${
+                                current.completed
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/25'
+                                  : 'bg-white text-black border-white hover:bg-neutral-200'
+                              }`}
+                            >
+                              {current.completed ? <RotateCcw size={15} /> : <Check size={15} strokeWidth={2.5} />}
+                              <span>{current.completed ? 'Completed · Reopen' : 'Mark done'}</span>
+                            </button>
                             {!current.completed && (
                               <button
                                 onClick={() => handleTogglePin(current.id)}
                                 title={isPinned(current) ? 'Unpin from feed' : 'Pin to top of feed'}
-                                className={`p-2.5 rounded-xl border transition ${
+                                aria-pressed={isPinned(current)}
+                                className={`h-9 flex items-center gap-1.5 px-3 rounded-xl text-[13px] font-medium border transition ${
                                   isPinned(current)
-                                    ? 'bg-white text-black border-white'
-                                    : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
+                                    ? 'bg-neutral-800 text-white border-neutral-600'
+                                    : 'bg-transparent hover:bg-neutral-900 text-neutral-300 hover:text-white border-neutral-800'
                                 }`}
                               >
                                 {isPinned(current) ? <PinOff size={15} /> : <Pin size={15} />}
+                                <span className="hidden sm:inline">{isPinned(current) ? 'Pinned' : 'Pin'}</span>
                               </button>
                             )}
                             <button
@@ -3224,29 +3463,33 @@ export default function App() {
                                 setMergeSourceId(current.id);
                               }}
                               title="Merge this task into another one"
-                              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800 transition"
+                              className="h-9 flex items-center gap-1.5 px-3 rounded-xl text-[13px] font-medium border bg-transparent hover:bg-neutral-900 text-neutral-300 hover:text-white border-neutral-800 transition"
                             >
                               <GitMerge size={15} />
                               <span>Merge</span>
                             </button>
-                            <button
-                              onClick={() => handleToggleComplete(current.id)}
-                              className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold border transition ${
-                                current.completed
-                                  ? 'bg-white text-black border-white shadow'
-                                  : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
-                              }`}
+                            <div className="flex-1" />
+                            <ConfirmDeleteButton
+                              onConfirm={() => removeTask(current.id)}
+                              title="Delete (kept in Recently deleted for 30 days)"
+                              confirmTitle="Tap again to delete"
+                              confirmText="Delete?"
+                              iconSize={15}
+                              className="h-9 flex items-center px-2.5 sm:px-3 rounded-xl border border-transparent text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
+                              confirmClassName="h-9 flex items-center px-3 rounded-xl border border-red-500 bg-red-600 text-white transition"
                             >
-                              <CheckCircle2 size={16} />
-                              <span>{current.completed ? "Done" : "Mark Done"}</span>
-                            </button>
+                              <span className="flex items-center gap-1.5 text-[13px] font-medium">
+                                <Trash2 size={15} />
+                                <span className="hidden sm:inline">Delete</span>
+                              </span>
+                            </ConfirmDeleteButton>
                           </div>
                         </div>
 
                         {/* Cognitive state: Active / Waiting / Milestone */}
                         {!current.completed && (
                           <div className="flex flex-col gap-2.5">
-                            <div className="grid grid-cols-3 gap-1 bg-neutral-950 p-1 rounded-xl border border-neutral-800 text-xs" role="radiogroup" aria-label="Task state">
+                            <div className="grid grid-cols-3 gap-1 bg-black p-1 rounded-xl border border-neutral-800 text-[13px]" role="radiogroup" aria-label="Task state">
                               {[
                                 { value: TASK_STATES.active, label: 'Active', icon: Circle, active: 'bg-neutral-800 text-white' },
                                 { value: TASK_STATES.waiting, label: 'Waiting', icon: Hourglass, active: 'bg-sky-500/15 text-sky-300' },
@@ -3304,9 +3547,9 @@ export default function App() {
                         )}
 
                         {/* Repeat + Tags */}
-                        <div className="flex flex-col sm:flex-row gap-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-[12rem_minmax(0,1fr)] gap-2.5">
                           {/* Repeat */}
-                          <div className="flex items-center gap-2 bg-neutral-950 border border-neutral-800 rounded-xl px-2.5 py-1.5 sm:w-56 shrink-0">
+                          <div className="flex items-center gap-2 bg-black border border-neutral-800 hover:border-neutral-700 rounded-xl px-3 h-10 min-w-0 transition">
                             <Repeat size={14} className={current.repeat ? 'text-violet-300 shrink-0' : 'text-neutral-500 shrink-0'} />
                             <select
                               value={REPEAT_PRESETS.some(p => p.key === repeatKey(current.repeat)) ? repeatKey(current.repeat) : 'custom'}
@@ -3320,7 +3563,7 @@ export default function App() {
                                   nextDueAt: t.completed && preset.repeat ? nextDueFrom(t.completedAt || Date.now(), preset.repeat) : null,
                                 }));
                               }}
-                              className="flex-1 min-w-0 bg-transparent text-xs text-white py-1 focus:outline-none [color-scheme:dark]"
+                              className="flex-1 min-w-0 bg-transparent text-[13px] text-white h-full focus:outline-none cursor-pointer [color-scheme:dark]"
                               aria-label="Repeat"
                             >
                               {REPEAT_PRESETS.map(p => <option key={p.key} value={p.key}>{p.label}</option>)}
@@ -3331,7 +3574,7 @@ export default function App() {
                           </div>
 
                           {/* Tags */}
-                          <div className="flex-1 flex flex-wrap items-center gap-1.5 bg-neutral-950 border border-neutral-800 focus-within:border-neutral-600 rounded-xl px-2.5 py-1.5 min-h-[40px]">
+                          <div className="min-w-0 flex flex-wrap items-center gap-1.5 bg-black border border-neutral-800 hover:border-neutral-700 focus-within:border-neutral-500 rounded-xl px-3 py-1.5 min-h-10 transition">
                             <Hash size={13} className="text-neutral-500 shrink-0" />
                             {(current.tags || []).map(tag => (
                               <span key={tag} className="inline-flex items-center gap-1 text-[11px] bg-neutral-900 border border-neutral-800 text-neutral-200 pl-2 pr-1 py-0.5 rounded-md">
@@ -3364,7 +3607,7 @@ export default function App() {
                                 if (tag) commitTask(current.id, t => ({ ...t, tags: [...new Set([...(t.tags || []), tag])] }));
                                 e.currentTarget.value = '';
                               }}
-                              className="flex-1 min-w-[90px] bg-transparent text-xs text-white placeholder-neutral-500 py-1 focus:outline-none"
+                              className="flex-1 min-w-[90px] bg-transparent text-[13px] text-white placeholder-neutral-500 py-1 focus:outline-none"
                             />
                           </div>
                         </div>
@@ -3375,179 +3618,178 @@ export default function App() {
                           </p>
                         )}
 
-                        {/* Overall Progress Bar */}
-                        {totalSubtasks > 0 && (
-                          <div className="flex flex-col gap-1.5">
-                            <div className="flex items-center justify-between text-xs text-neutral-400">
-                              <span>Overall Progress</span>
-                              <span className="font-mono text-white font-semibold">{completedSubtasks} of {totalSubtasks} steps ({progressPct}%)</span>
-                            </div>
-                            <div className="w-full bg-neutral-900 h-1.5 rounded-full overflow-hidden">
-                              <div 
-                                className="bg-white h-full transition-all duration-300"
-                                style={{ width: `${progressPct}%` }}
-                              ></div>
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Phased Roadmaps Section */}
-                        <div className="flex flex-col gap-3.5">
-                          <div className="flex items-center justify-between">
-                            <h3 className="font-bold text-sm text-white uppercase tracking-wider">
-                              Phased Roadmaps
-                            </h3>
-
-                            {!isAddingPhase && (
-                              <button 
-                                onClick={() => setIsAddingPhase(true)}
-                                className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 transition flex items-center gap-1"
-                              >
-                                <Plus size={13} />
-                                <span>Add Phase</span>
-                              </button>
-                            )}
-                          </div>
-
-                          {/* In-App Phase Creator (No Browser Prompt) */}
-                          {isAddingPhase && (
-                            <div className="bg-neutral-900 border border-neutral-700 p-2.5 rounded-xl flex items-center gap-2">
-                              <input 
-                                type="text"
-                                autoFocus
-                                value={newPhaseName}
-                                onChange={(e) => setNewPhaseName(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' && newPhaseName.trim()) {
-                                    const updatedPhases = [
-                                      ...taskPhases,
-                                      { id: newId('phase'), name: newPhaseName.trim(), subtasks: [] }
-                                    ];
-                                    updatePhases(updatedPhases);
-                                    setNewPhaseName('');
-                                    setIsAddingPhase(false);
-                                  }
-                                  if (e.key === 'Escape') {
-                                    setIsAddingPhase(false);
-                                    setNewPhaseName('');
-                                  }
-                                }}
-                                placeholder="Phase title (e.g. Phase 2: Execution)..."
-                                className="flex-1 bg-black text-xs text-white px-3 py-1.5 rounded-lg border border-neutral-800 focus:outline-none focus:border-white"
+                        {/* Steps (plain tasks) or Phases (projects) */}
+                        {(() => {
+                          const realPhases = hasRealPhases(current);
+                          const plainSteps = realPhases ? [] : (current.subtasks || []);
+                          const updatePlainSteps = (mapSteps) => commitTask(current.id, t => ({
+                            ...t,
+                            phases: [],
+                            subtasks: mapSteps(t.subtasks || []),
+                            lastInteractedAt: Date.now(),
+                          }));
+                          const addPhase = () => {
+                            const name = newPhaseName.trim();
+                            if (!name) return;
+                            // Turning a plain list into phases: existing steps become "Phase 1"
+                            const base = realPhases
+                              ? taskPhases
+                              : (plainSteps.length ? [{ id: newId('phase'), name: 'Phase 1', subtasks: plainSteps }] : []);
+                            updatePhases([...base, { id: newId('phase'), name, subtasks: [] }]);
+                            setNewPhaseName('');
+                            setIsAddingPhase(false);
+                          };
+                          const stepRow = (st, key, onToggle, onRemove) => (
+                            <div key={key} className="group flex items-start gap-3 py-1.5 -mx-2 px-2 rounded-lg hover:bg-neutral-900/50 transition">
+                              <input
+                                type="checkbox"
+                                checked={!!st.done}
+                                onChange={onToggle}
+                                aria-label={st.title}
+                                className="check mt-0.5"
                               />
-                              <button 
-                                onClick={() => {
-                                  if (newPhaseName.trim()) {
-                                    const updatedPhases = [
-                                      ...taskPhases,
-                                      { id: newId('phase'), name: newPhaseName.trim(), subtasks: [] }
-                                    ];
-                                    updatePhases(updatedPhases);
-                                    setNewPhaseName('');
-                                    setIsAddingPhase(false);
-                                  }
-                                }}
-                                className="px-3 py-1.5 bg-white text-black text-xs font-bold rounded-lg hover:bg-neutral-200"
+                              <span className={`flex-1 min-w-0 text-sm leading-relaxed break-words ${st.done ? 'line-through text-neutral-500' : 'text-neutral-200'}`}>
+                                {st.title}
+                              </span>
+                              <button
+                                onClick={onRemove}
+                                title="Remove step"
+                                aria-label={`Remove step ${st.title}`}
+                                className="-my-1 h-7 w-7 shrink-0 flex items-center justify-center rounded-md text-neutral-600 hover:text-red-400 hover:bg-neutral-900 [@media(pointer:fine)]:opacity-0 group-hover:opacity-100 focus:opacity-100 transition"
                               >
-                                Add
-                              </button>
-                              <button 
-                                onClick={() => {
-                                  setIsAddingPhase(false);
-                                  setNewPhaseName('');
-                                }}
-                                className="px-2 py-1.5 text-xs text-neutral-400 hover:text-white"
-                              >
-                                Cancel
+                                <X size={13} />
                               </button>
                             </div>
-                          )}
+                          );
+                          const addStepInput = (placeholder, onAdd) => (
+                            <div className="relative mt-1">
+                              <Plus size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-neutral-600 pointer-events-none" />
+                              <input
+                                type="text"
+                                placeholder={placeholder}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && e.currentTarget.value.trim()) {
+                                    onAdd({ id: newId('step'), title: e.currentTarget.value.trim(), done: false });
+                                    e.currentTarget.value = '';
+                                  }
+                                }}
+                                className="w-full h-9 bg-transparent text-sm text-white placeholder-neutral-600 pl-8 pr-3 rounded-lg border border-dashed border-neutral-800 hover:border-neutral-700 focus:border-neutral-500 focus:border-solid focus:outline-none transition"
+                              />
+                            </div>
+                          );
 
-                          {/* Phases List */}
-                          <div className="space-y-4">
-                            {taskPhases.map((phase, pIdx) => {
-                              const pTotal = phase.subtasks?.length || 0;
-                              const pDone = phase.subtasks?.filter(s => s.done)?.length || 0;
-
-                              return (
-                                <div key={phase.id || pIdx} className="bg-neutral-950 border border-neutral-800 rounded-xl p-3.5 flex flex-col gap-3">
-                                  <div className="flex items-center justify-between border-b border-neutral-900 pb-2">
-                                    <div className="flex items-center gap-2">
-                                      <span className="font-semibold text-xs text-white">{phase.name}</span>
-                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-neutral-900 text-neutral-400">
-                                        {pDone}/{pTotal}
-                                      </span>
-                                    </div>
-                                    <ConfirmDeleteButton 
-                                      onConfirm={() => {
-                                        const updatedPhases = taskPhases.filter((_, idx) => idx !== pIdx);
-                                        updatePhases(updatedPhases);
-                                      }}
-                                      title={`Remove phase "${phase.name}"`}
-                                      confirmTitle="Click tick to confirm phase removal"
-                                      className="text-neutral-500 hover:text-red-400 p-1 transition"
-                                      confirmClassName="bg-red-600 text-white rounded p-1 animate-pulse transition"
-                                      iconSize={12}
-                                    />
-                                  </div>
-
-                                  {/* Subtasks inside this phase */}
-                                  <div className="space-y-2">
-                                    {(phase.subtasks || []).map((st, sIdx) => (
-                                      <div key={st.id || sIdx} className="flex items-center justify-between gap-2 text-xs text-neutral-300 group">
-                                        <div className="flex items-center gap-2 min-w-0">
-                                          <input 
-                                            type="checkbox"
-                                            checked={st.done}
-                                            onChange={() => updatePhaseSteps(pIdx, steps => steps.map((s, i) => (i === sIdx ? { ...s, done: !s.done } : s)))}
-                                            className="h-5 w-5 sm:h-3.5 sm:w-3.5 shrink-0 rounded border-neutral-700 bg-black text-white cursor-pointer"
-                                          />
-                                          <span className={st.done ? 'line-through text-neutral-500 truncate' : 'truncate'}>
-                                            {st.title}
-                                          </span>
-                                        </div>
-
-                                        <button
-                                          onClick={() => updatePhaseSteps(pIdx, steps => steps.filter((_, idx) => idx !== sIdx))}
-                                          title="Remove step"
-                                          className="text-neutral-600 hover:text-red-400 sm:opacity-0 sm:group-hover:opacity-100 transition p-1.5 sm:p-0.5"
-                                        >
-                                          <X size={12} />
-                                        </button>
-                                      </div>
-                                    ))}
-
-                                    {/* Add step input */}
-                                    <div className="flex gap-1.5 pt-1">
-                                      <input 
-                                        type="text" 
-                                        placeholder={`Add step to ${phase.name}...`}
-                                        onKeyDown={(e) => {
-                                          if (e.key === 'Enter' && e.target.value.trim()) {
-                                            const title = e.target.value.trim();
-                                            updatePhaseSteps(pIdx, steps => [...steps, {
-                                              id: newId(),
-                                              title,
-                                              done: false
-                                            }]);
-                                            e.target.value = '';
-                                          }
-                                        }}
-                                        className="flex-1 bg-black text-xs text-white placeholder-neutral-600 px-2.5 py-1.5 rounded-lg border border-neutral-800 focus:outline-none focus:border-white"
-                                      />
-                                    </div>
-                                  </div>
-                                </div>
-                              );
-                            })}
-
-                            {taskPhases.length === 0 && (
-                              <div className="text-center py-4 text-xs text-neutral-500 border border-dashed border-neutral-800 rounded-xl">
-                                No phases added. Click "Add Phase" above to organize steps.
+                          return (
+                            <div className="flex flex-col gap-3">
+                              <div className="flex items-center justify-between gap-3">
+                                <h3 className="text-sm font-semibold text-white flex items-baseline gap-2">
+                                  {realPhases ? 'Phases' : 'Steps'}
+                                  {totalSubtasks > 0 && (
+                                    <span className="text-xs font-normal text-neutral-500 tabular-nums">
+                                      {completedSubtasks}/{totalSubtasks} · {progressPct}%
+                                    </span>
+                                  )}
+                                </h3>
+                                {!isAddingPhase && (
+                                  <button
+                                    onClick={() => setIsAddingPhase(true)}
+                                    title={realPhases ? 'Add another phase' : 'Split this task into phases'}
+                                    className="h-8 text-xs font-medium px-2.5 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-900 transition flex items-center gap-1"
+                                  >
+                                    <Plus size={13} />
+                                    <span>Add phase</span>
+                                  </button>
+                                )}
                               </div>
-                            )}
-                          </div>
-                        </div>
+
+                              {totalSubtasks > 0 && (
+                                <div className="w-full bg-neutral-900 h-1 rounded-full overflow-hidden -mt-1" aria-hidden="true">
+                                  <div className="bg-white h-full rounded-full transition-all duration-300" style={{ width: `${progressPct}%` }} />
+                                </div>
+                              )}
+
+                              {isAddingPhase && (
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={newPhaseName}
+                                    onChange={(e) => setNewPhaseName(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') addPhase();
+                                      if (e.key === 'Escape') {
+                                        setIsAddingPhase(false);
+                                        setNewPhaseName('');
+                                      }
+                                    }}
+                                    placeholder={realPhases || !plainSteps.length ? 'Phase name (e.g. Design)' : 'Next phase name (current steps become Phase 1)'}
+                                    className="flex-1 min-w-0 h-9 bg-black text-sm text-white placeholder-neutral-600 px-3 rounded-lg border border-neutral-700 focus:outline-none focus:border-neutral-400"
+                                  />
+                                  <button onClick={addPhase} className="h-9 px-3.5 bg-white text-black text-xs font-semibold rounded-lg hover:bg-neutral-200 transition">
+                                    Add
+                                  </button>
+                                  <button
+                                    onClick={() => {
+                                      setIsAddingPhase(false);
+                                      setNewPhaseName('');
+                                    }}
+                                    className="h-9 px-2.5 text-xs text-neutral-400 hover:text-white transition"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              )}
+
+                              {!realPhases && (
+                                <div>
+                                  {plainSteps.map((st, sIdx) => stepRow(
+                                    st,
+                                    st.id || sIdx,
+                                    () => updatePlainSteps(steps => steps.map((s, i) => (i === sIdx ? { ...s, done: !s.done } : s))),
+                                    () => updatePlainSteps(steps => steps.filter((_, i) => i !== sIdx)),
+                                  ))}
+                                  {addStepInput(plainSteps.length ? 'Add a step' : 'Break it down: add a first step', step => updatePlainSteps(steps => [...steps, step]))}
+                                </div>
+                              )}
+
+                              {realPhases && (
+                                <div className="flex flex-col gap-3">
+                                  {taskPhases.map((phase, pIdx) => {
+                                    const pTotal = phase.subtasks?.length || 0;
+                                    const pDone = phase.subtasks?.filter(s => s.done)?.length || 0;
+                                    return (
+                                      <div key={phase.id || pIdx} className="rounded-xl border border-neutral-800 bg-black/40 p-3 sm:p-3.5">
+                                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                                          <div className="flex items-center gap-2 min-w-0">
+                                            <span className={`h-5 min-w-5 px-1 rounded-md text-[11px] font-semibold flex items-center justify-center tabular-nums ${pTotal > 0 && pDone === pTotal ? 'bg-emerald-500/15 text-emerald-300' : 'bg-neutral-900 text-neutral-400'}`}>
+                                              {pIdx + 1}
+                                            </span>
+                                            <span className="font-semibold text-sm text-white truncate">{phase.name}</span>
+                                            <span className="text-[11px] text-neutral-500 tabular-nums shrink-0">{pDone}/{pTotal}</span>
+                                          </div>
+                                          <ConfirmDeleteButton
+                                            onConfirm={() => updatePhases(taskPhases.filter((_, idx) => idx !== pIdx))}
+                                            title={`Remove phase "${phase.name}"`}
+                                            confirmTitle="Tap the tick to remove this phase"
+                                            className="h-7 w-7 flex items-center justify-center rounded-md text-neutral-600 hover:text-red-400 hover:bg-neutral-900 transition"
+                                            confirmClassName="h-7 w-7 flex items-center justify-center rounded-md bg-red-600 text-white transition"
+                                            iconSize={13}
+                                          />
+                                        </div>
+                                        {(phase.subtasks || []).map((st, sIdx) => stepRow(
+                                          st,
+                                          st.id || sIdx,
+                                          () => updatePhaseSteps(pIdx, steps => steps.map((s, i) => (i === sIdx ? { ...s, done: !s.done } : s))),
+                                          () => updatePhaseSteps(pIdx, steps => steps.filter((_, idx) => idx !== sIdx)),
+                                        ))}
+                                        {addStepInput(`Add a step to ${phase.name}`, step => updatePhaseSteps(pIdx, steps => [...steps, step]))}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         {/* Obsidian-Style Live Preview Scratchpad & Notes */}
                         <Suspense fallback={<PanelFallback className="h-48" />}>
@@ -3560,22 +3802,22 @@ export default function App() {
                       </div>
 
                       {/* RIGHT: INTERACTIVE REFERENCE DOCK */}
-                      <div className="xl:col-span-5 bg-black border border-neutral-800 rounded-xl p-4 sm:p-5 flex flex-col gap-5 xl:sticky xl:top-20 xl:max-h-[640px] xl:overflow-y-auto">
+                      <div className="xl:col-span-5 min-w-0 bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-5 flex flex-col gap-5 xl:sticky xl:top-[5.5rem] xl:max-h-[calc(100vh-7.5rem)] xl:overflow-y-auto">
                         
                         {/* Reference Dock Header with "+ Add Reference" from Vault */}
-                        <div className="flex items-center justify-between border-b border-neutral-800 pb-2.5">
-                          <h3 className="font-bold text-sm text-white uppercase tracking-wider flex items-center gap-2">
-                            <Paperclip size={15} />
-                            <span>Reference Dock</span>
+                        <div className="flex items-center justify-between gap-3">
+                          <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                            <Paperclip size={15} className="text-neutral-500" />
+                            <span>Files & references</span>
                           </h3>
 
                           <button 
                             onClick={() => setIsVaultPickerOpen(true)}
-                            title="Add existing reference from Vault"
-                            className="px-2.5 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-lg text-xs font-medium transition flex items-center gap-1.5"
+                            title="Attach something that's already in the Vault"
+                            className="h-8 shrink-0 px-2.5 bg-neutral-900 hover:bg-neutral-800 text-neutral-200 hover:text-white border border-neutral-800 rounded-lg text-xs font-medium transition flex items-center gap-1.5"
                           >
-                            <Plus size={13} />
-                            <span>Add Reference</span>
+                            <HardDrive size={13} />
+                            <span>From Vault</span>
                           </button>
                         </div>
 
@@ -3595,13 +3837,13 @@ export default function App() {
                             <>
                               {/* Audio Memos in Dock (Multi-Audio Support with Unlink vs Delete) */}
                               <div className="flex flex-col gap-2.5">
-                                <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
-                                  <span>Audio Memos ({taskAudios.length})</span>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[13px] font-medium text-neutral-300">Voice memos <span className="text-neutral-600 tabular-nums">{taskAudios.length || ''}</span></span>
                                   
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex items-center -mr-1.5">
                                     {/* Upload Audio File(s) */}
-                                    <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
-                                      + Upload
+                                    <label className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-900 transition cursor-pointer">
+                                      <Upload size={13} /> Upload
                                       <input 
                                         type="file" 
                                         accept="audio/*" 
@@ -3636,67 +3878,53 @@ export default function App() {
                                     {/* Record Live Audio */}
                                     <button 
                                       onClick={() => {
-                                        if (isRecording) {
-                                          stopRecording();
-                                        } else {
-                                          startRecording();
-                                        }
+                                        if (isRecording) return;
+                                        // The finished memo is attached to this task (not the capture box)
+                                        recordTargetRef.current = current.id;
+                                        startRecording();
                                       }}
-                                      className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition ${
-                                        isRecording 
-                                          ? 'bg-red-500/20 text-red-400 border-red-500/40' 
-                                          : 'bg-neutral-900 text-neutral-300 hover:text-white border-neutral-800'
-                                      }`}
+                                      disabled={isRecording}
+                                      className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-900 transition disabled:opacity-40 disabled:cursor-default"
                                     >
-                                      <Mic size={12} />
-                                      <span>{isRecording ? "Stop" : "+ Record"}</span>
+                                      <Mic size={13} /> Record
                                     </button>
                                   </div>
                                 </div>
 
-                                {isRecording && (
-                                  <div className="p-2.5 bg-neutral-950 border border-neutral-800 rounded-lg flex items-center justify-between text-xs text-white animate-pulse">
-                                    <span>Recording ({recordingSeconds}s)...</span>
-                                    <button 
-                                      onClick={() => {
-                                        stopRecording();
-                                        setTimeout(async () => {
-                                          if (audioDraft) {
-                                            const newAudioItem = {
-                                              id: newId('audio-rec'),
-                                              name: `Voice Memo ${taskAudios.length + 1}`,
-                                              url: audioDraft.url,
-                                              duration: audioDraft.duration,
-                                              createdAt: Date.now()
-                                            };
-                                            const updatedAudios = [...taskAudios, newAudioItem];
-                                            updateCurrentTask({
-                                              audios: updatedAudios,
-                                              audioUrl: updatedAudios[0]?.url || null,
-                                              audioDuration: updatedAudios[0]?.duration || 0
-                                            });
-                                            await registerAssetToVault(newAudioItem, current.title);
-                                          }
-                                        }, 300);
-                                      }} 
-                                      className="text-xs bg-white text-black px-2 py-0.5 rounded font-bold"
-                                    >
-                                      Save
-                                    </button>
+                                {isRecording && recordTargetRef.current === current.id && (
+                                  <div className="px-3 py-2 bg-red-500/5 border border-red-500/25 rounded-xl flex items-center justify-between gap-2 text-xs text-white">
+                                    <span className="flex items-center gap-2">
+                                      <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
+                                      Recording <span className="tabular-nums text-neutral-400">{Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, '0')}</span>
+                                    </span>
+                                    <span className="flex items-center gap-1">
+                                      <button
+                                        onClick={() => {
+                                          recordTargetRef.current = null;
+                                          cancelRecording();
+                                        }}
+                                        className="h-7 px-2.5 rounded-md text-neutral-400 hover:text-white transition"
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button onClick={stopRecording} className="h-7 px-3 rounded-md bg-white text-black font-semibold hover:bg-neutral-200 transition">
+                                        Save
+                                      </button>
+                                    </span>
                                   </div>
                                 )}
 
                                 {taskAudios.length > 0 ? (
                                   <div className="space-y-2">
                                     {taskAudios.map((audio, aIdx) => (
-                                      <div key={audio.id || aIdx} className="p-3 bg-neutral-950 border border-neutral-800 rounded-xl flex flex-col gap-2">
-                                        <div className="flex items-center justify-between text-xs text-white">
-                                          <div className="flex items-center gap-2 truncate">
-                                            <Volume2 size={13} className="text-neutral-400 shrink-0" />
-                                            <span className="font-semibold truncate">{audio.name || `Voice Memo ${aIdx + 1}`}</span>
-                                            {audio.duration > 0 && <span className="text-neutral-500 shrink-0 font-mono">({audio.duration}s)</span>}
-                                          </div>
-                                          
+                                      <div key={audio.id || aIdx} className="flex items-center gap-1">
+                                        <AudioPlayer
+                                          src={assetUrl(audio)}
+                                          resolveSrc={() => ensureAssetUrl(audio)}
+                                          name={audio.name || `Voice memo ${aIdx + 1}`}
+                                          duration={audio.duration}
+                                          className="flex-1 min-w-0 !p-2"
+                                        />
                                           {/* Unlink vs Delete Buttons */}
                                           <div className="flex items-center gap-1 shrink-0">
                                             <button 
@@ -3709,13 +3937,13 @@ export default function App() {
                                                   audioDuration: updated[0]?.duration || 0
                                                 });
                                               }}
-                                              className="p-1 rounded text-neutral-400 hover:text-white hover:bg-neutral-900 transition flex items-center gap-1 text-[11px]"
-                                              title="Unlink from task (keeps in Vault)"
+                                              className="h-8 w-8 rounded-lg text-neutral-500 hover:text-white hover:bg-neutral-900 transition flex items-center justify-center"
+                                              title="Remove from this task (stays in the Vault)"
+                                              aria-label="Remove from this task"
                                             >
-                                              <Link2Off size={13} />
-                                              <span className="hidden sm:inline">Unlink</span>
+                                              <Link2Off size={14} />
                                             </button>
-                                            <ConfirmDeleteButton 
+                                            <ConfirmDeleteButton
                                               onConfirm={async () => {
                                                 // Delete permanently from Vault & all tasks
                                                 const updated = taskAudios.filter((_, idx) => idx !== aIdx);
@@ -3740,35 +3968,27 @@ export default function App() {
                                                   syncSingleVaultDelete(aId, userRef.current);
                                                 }
                                               }}
-                                              className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
-                                              confirmClassName="p-1 rounded bg-red-600 text-white animate-pulse transition"
-                                              title="Delete permanently from Vault"
-                                              confirmTitle="Click tick to confirm deletion"
-                                              iconSize={13}
+                                              className="h-8 w-8 rounded-lg text-neutral-600 hover:text-red-400 hover:bg-red-500/10 transition flex items-center justify-center"
+                                              confirmClassName="h-8 w-8 rounded-lg bg-red-600 text-white transition flex items-center justify-center"
+                                              title="Delete permanently from the Vault"
+                                              confirmTitle="Tap the tick to delete for good"
+                                              iconSize={14}
                                             />
                                           </div>
-                                        </div>
-                                        <AudioPlayer
-                                          src={assetUrl(audio)}
-                                          resolveSrc={() => ensureAssetUrl(audio)}
-                                          name={audio.name || 'Voice memo'}
-                                          duration={audio.duration}
-                                          className="!p-2"
-                                        />
                                       </div>
                                     ))}
                                   </div>
                                 ) : (
-                                  <p className="text-[11px] text-neutral-500">No audio memos attached.</p>
+                                  <p className="text-xs text-neutral-600">None yet.</p>
                                 )}
                               </div>
 
                               {/* Documents & PDFs with In-App Studio Viewer & Unlink vs Delete */}
-                              <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
-                                <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
-                                  <span>Documents & PDFs ({current.documents?.length || 0})</span>
-                                  <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
-                                    + Upload Doc
+                              <div className="flex flex-col gap-2 pt-4 border-t border-neutral-800/70">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[13px] font-medium text-neutral-300">Documents <span className="text-neutral-600 tabular-nums">{current.documents?.length || ''}</span></span>
+                                  <label className="-mr-1.5 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-900 transition cursor-pointer">
+                                    <Upload size={13} /> Upload
                                     <input 
                                       type="file" 
                                       accept=".pdf,.doc,.docx,.txt,.svg"
@@ -3853,16 +4073,16 @@ export default function App() {
                                     ))}
                                   </div>
                                 ) : (
-                                  <p className="text-[11px] text-neutral-500">No documents attached.</p>
+                                  <p className="text-xs text-neutral-600">None yet. You can also drop or paste files here.</p>
                                 )}
                               </div>
 
                               {/* Images & Photos in Dock with Studio Viewer & Unlink vs Delete */}
-                              <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
-                                <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
-                                  <span>Images & Photos ({current.images?.length || 0})</span>
-                                  <label className="cursor-pointer px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition">
-                                    + Upload Image
+                              <div className="flex flex-col gap-2 pt-4 border-t border-neutral-800/70">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[13px] font-medium text-neutral-300">Images <span className="text-neutral-600 tabular-nums">{current.images?.length || ''}</span></span>
+                                  <label className="-mr-1.5 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-900 transition cursor-pointer">
+                                    <Upload size={13} /> Upload
                                     <input 
                                       type="file" 
                                       accept="image/*,.svg"
@@ -3952,54 +4172,62 @@ export default function App() {
                                     ))}
                                   </div>
                                 ) : (
-                                  <p className="text-[11px] text-neutral-500">No images attached.</p>
+                                  <p className="text-xs text-neutral-600">None yet. Paste a screenshot with Ctrl+V.</p>
                                 )}
                               </div>
                             </>
                           );
                         })()}
 
-                        {/* Video Links in Dock */}
-                        <div className="flex flex-col gap-2.5 pt-2 border-t border-neutral-900">
-                          <div className="flex items-center justify-between text-xs font-semibold text-neutral-400">
-                            <span>Video Reference</span>
-                            <button 
-                              onClick={() => {
-                                const link = prompt('Enter YouTube or Loom video URL:');
-                                if (link && link.trim()) {
-                                  updateCurrentTask({ videoLink: link.trim() });
-                                }
-                              }}
-                              className="px-2 py-1 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-md text-[11px] font-medium transition"
-                            >
-                              {current.videoLink ? "Edit Link" : "+ Add Link"}
-                            </button>
+                        {/* Video link */}
+                        <div className="flex flex-col gap-2 pt-4 border-t border-neutral-800/70">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[13px] font-medium text-neutral-300">Video</span>
+                            {current.videoLink && (
+                              <button
+                                onClick={() => updateCurrentTask({ videoLink: '' })}
+                                className="-mr-1.5 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium text-neutral-500 hover:text-red-400 hover:bg-neutral-900 transition"
+                              >
+                                <X size={13} /> Remove
+                              </button>
+                            )}
                           </div>
 
                           {current.videoLink && getYouTubeId(current.videoLink) && (
-                            <div className="rounded-lg overflow-hidden aspect-video border border-neutral-800 bg-black">
-                              <iframe 
-                                src={`https://www.youtube.com/embed/${getYouTubeId(current.videoLink)}`}
-                                title="Video"
-                                className="w-full h-full"
-                                allowFullScreen
-                              />
-                            </div>
+                            <YouTubeEmbed videoId={getYouTubeId(current.videoLink)} title={current.title} />
                           )}
 
                           {current.videoLink && !getYouTubeId(current.videoLink) && (
-                            <a 
-                              href={current.videoLink} 
-                              target="_blank" 
-                              rel="noopener noreferrer"
-                              className="text-xs text-neutral-300 hover:text-white underline truncate"
-                            >
-                              {current.videoLink}
-                            </a>
+                            safeHref(current.videoLink) ? (
+                              <a
+                                href={safeHref(current.videoLink)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-xs text-sky-300 hover:underline truncate"
+                              >
+                                {current.videoLink}
+                              </a>
+                            ) : (
+                              <span className="text-xs text-neutral-400 truncate">{current.videoLink}</span>
+                            )
                           )}
 
                           {!current.videoLink && (
-                            <p className="text-[11px] text-neutral-500">No video attached.</p>
+                            <input
+                              key={`video-${current.id}`}
+                              type="url"
+                              inputMode="url"
+                              placeholder="Paste a YouTube or Loom link, then press Enter"
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && e.currentTarget.value.trim()) {
+                                  updateCurrentTask({ videoLink: e.currentTarget.value.trim() });
+                                }
+                              }}
+                              onBlur={(e) => {
+                                if (e.currentTarget.value.trim()) updateCurrentTask({ videoLink: e.currentTarget.value.trim() });
+                              }}
+                              className="w-full h-9 bg-transparent text-[13px] text-white placeholder-neutral-600 px-3 rounded-lg border border-dashed border-neutral-800 hover:border-neutral-700 focus:border-neutral-500 focus:border-solid focus:outline-none transition"
+                            />
                           )}
                         </div>
 
@@ -4009,10 +4237,18 @@ export default function App() {
                   );
                 })()
               ) : (
-                <div className="hidden lg:flex flex-1 min-w-0 flex-col items-center justify-center text-neutral-500 gap-3 border border-dashed border-neutral-800 rounded-xl p-16 text-center">
-                  <Eye size={36} className="text-neutral-600" />
-                  <p className="text-base font-semibold text-white">Select a task from the list</p>
-                  <p className="text-xs text-neutral-400 max-w-sm">Choose any task on the left to review its phases, notes, and references.</p>
+                <div className="hidden lg:flex flex-1 min-w-0 self-stretch min-h-[60vh] flex-col items-center justify-center text-neutral-500 gap-2 border border-dashed border-neutral-800 rounded-2xl p-16 text-center">
+                  {!isWorkstationSidebarOpen && (
+                    <button
+                      onClick={() => setIsWorkstationSidebarOpen(true)}
+                      className="mb-2 h-9 px-3 inline-flex items-center gap-2 rounded-lg border border-neutral-800 text-sm text-neutral-300 hover:text-white hover:border-neutral-600 transition"
+                    >
+                      <PanelLeftOpen size={16} /> Show task list
+                    </button>
+                  )}
+                  <ListTodo size={32} className="text-neutral-700 mb-1" />
+                  <p className="text-base font-semibold text-white">Pick a task to work on</p>
+                  <p className="text-sm text-neutral-500 max-w-sm">Its steps, notes and files open here.</p>
                 </div>
               )}
 
@@ -4037,252 +4273,164 @@ export default function App() {
         {/* ═══════════ TAB 3: VAULT VIEW ═══════════ */}
         {activeTab === 'vault' && (
           <Suspense fallback={<PanelFallback className="h-96" />}>
-          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-6 lg:min-h-[700px] flex flex-col gap-5 sm:gap-6">
-            
+          <div className="flex flex-col gap-4 sm:gap-5">
+
             {/* Vault Header */}
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-neutral-800 pb-5">
-              <div>
-                <div className="flex items-center gap-3">
-                  <h2 className="text-2xl font-bold text-white tracking-tight">Vault</h2>
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-white/10 text-white border border-neutral-700">
-                    {allVaultUnified.length} Assets
-                  </span>
-                  {unlinkedVaultCount > 0 && (
-                    <button
-                      onClick={() => setVaultCategoryFilter(vaultCategoryFilter === 'unlinked' ? 'all' : 'unlinked')}
-                      className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border transition ${
-                        vaultCategoryFilter === 'unlinked'
-                          ? 'bg-amber-400 text-black border-amber-400 font-bold'
-                          : 'bg-amber-500/15 text-amber-300 border-amber-500/30 hover:bg-amber-500/25'
-                      }`}
-                      title="Toggle filter for unlinked assets"
-                    >
-                      {unlinkedVaultCount} Unlinked
-                    </button>
-                  )}
-                </div>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-baseline gap-2.5">
+                <h2 className="text-2xl font-bold text-white tracking-tight">Vault</h2>
+                <span className="text-sm text-neutral-500 tabular-nums">
+                  {allVaultUnified.length} file{allVaultUnified.length === 1 ? '' : 's'}
+                </span>
               </div>
 
               {/* Header Actions */}
-              <div className="flex items-center gap-2.5 flex-wrap">
+              <div className="flex items-center gap-2">
                 {/* Direct Upload to Vault */}
-                <input 
+                <input
                   ref={vaultDirectUploadInputRef}
-                  type="file" 
-                  multiple 
-                  className="hidden" 
+                  type="file"
+                  multiple
+                  className="hidden"
                   onChange={(e) => {
                     handleDirectVaultUpload(e.target.files);
                     e.target.value = '';
                   }}
                 />
-                <button
-                  onClick={() => vaultDirectUploadInputRef.current?.click()}
-                  className="px-3.5 py-2 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 hover:border-neutral-500 rounded-xl text-xs font-semibold text-white transition flex items-center gap-2 shadow-sm"
-                  title="Upload documents, images, or files directly into Vault"
-                >
-                  <Upload size={14} />
-                  <span>+ Upload to Vault</span>
-                </button>
-
                 {/* Direct Audio Recording to Vault */}
                 {isVaultRecording ? (
                   <button
                     onClick={stopVaultAudioRecord}
-                    className="px-3.5 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold transition flex items-center gap-2 animate-pulse shadow-lg shadow-red-950"
+                    className="h-9 px-3.5 bg-red-600 hover:bg-red-500 text-white rounded-xl text-[13px] font-semibold transition flex items-center gap-2"
                   >
-                    <Square size={13} className="fill-white" />
-                    <span>Stop ({vaultRecordSeconds}s)</span>
+                    <Square size={12} className="fill-white" />
+                    <span className="tabular-nums">Stop · {Math.floor(vaultRecordSeconds / 60)}:{String(vaultRecordSeconds % 60).padStart(2, '0')}</span>
                   </button>
                 ) : (
                   <button
                     onClick={startVaultAudioRecord}
-                    className="px-3.5 py-2 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 hover:border-neutral-500 rounded-xl text-xs font-semibold text-white transition flex items-center gap-2 shadow-sm"
-                    title="Record a voice memo directly into Vault"
+                    className="h-9 px-3 border border-neutral-800 hover:border-neutral-600 hover:bg-neutral-900 rounded-xl text-[13px] font-medium text-neutral-200 hover:text-white transition flex items-center gap-2"
+                    title="Record a voice memo straight into the Vault"
                   >
-                    <Mic size={14} />
-                    <span>Record Memo</span>
+                    <Mic size={15} />
+                    <span>Record</span>
                   </button>
                 )}
-
-                {/* Purge Unlinked if any */}
-                {unlinkedVaultCount > 0 && (
-                  <ConfirmDeleteButton
-                    onConfirm={handlePurgeUnlinkedAssets}
-                    title="Permanently remove all unlinked assets from Vault"
-                    confirmTitle="Click tick to confirm purging unlinked assets"
-                    confirmText="Confirm Purge?"
-                    defaultText="Purge Unlinked"
-                    showText={true}
-                    className="px-3 py-2 bg-neutral-900 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 border border-neutral-800 hover:border-red-500/40 rounded-xl text-xs font-medium transition flex items-center gap-1.5"
-                    confirmClassName="px-3 py-2 bg-red-600 hover:bg-red-500 text-white border border-red-500 rounded-xl text-xs font-bold transition flex items-center gap-1.5 animate-pulse shadow-md shadow-red-950"
-                    iconSize={13}
-                  />
-                )}
-
-                <button 
-                  onClick={() => setActiveTab('feed')}
-                  className="px-4 py-2 bg-white text-black hover:bg-neutral-200 rounded-xl text-xs font-bold transition shadow"
+                <button
+                  onClick={() => vaultDirectUploadInputRef.current?.click()}
+                  className="h-9 px-3.5 bg-white hover:bg-neutral-200 rounded-xl text-[13px] font-semibold text-black transition flex items-center gap-2"
+                  title="Upload documents, images or other files into the Vault (or drop them anywhere)"
                 >
-                  Back to Feed
+                  <Upload size={15} />
+                  <span>Upload</span>
                 </button>
               </div>
             </div>
 
-            {/* Vault Filter Cards */}
-            <div className={`grid grid-cols-2 sm:grid-cols-3 ${unlinkedVaultCount > 0 ? 'lg:grid-cols-6' : 'lg:grid-cols-5'} gap-3`}>
-              <div 
-                onClick={() => setVaultCategoryFilter('all')}
-                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
-                  vaultCategoryFilter === 'all' 
-                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
-                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
-                }`}
-              >
-                <div>
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">All Assets</div>
-                  <div className="text-xl font-bold text-white mt-0.5">{allVaultUnified.length}</div>
-                </div>
-                <HardDrive size={20} className={vaultCategoryFilter === 'all' ? 'text-white' : 'text-neutral-500'} />
-              </div>
-
-              <div 
-                onClick={() => setVaultCategoryFilter('documents')}
-                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
-                  vaultCategoryFilter === 'documents' 
-                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
-                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
-                }`}
-              >
-                <div>
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Docs & PDFs</div>
-                  <div className="text-xl font-bold text-white mt-0.5">{allVaultDocs.length}</div>
-                </div>
-                <FileText size={20} className={vaultCategoryFilter === 'documents' ? 'text-white' : 'text-neutral-500'} />
-              </div>
-
-              <div 
-                onClick={() => setVaultCategoryFilter('audio')}
-                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
-                  vaultCategoryFilter === 'audio' 
-                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
-                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
-                }`}
-              >
-                <div>
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Voice Memos</div>
-                  <div className="text-xl font-bold text-white mt-0.5">{allVaultAudios.length}</div>
-                </div>
-                <Volume2 size={20} className={vaultCategoryFilter === 'audio' ? 'text-white' : 'text-neutral-500'} />
-              </div>
-
-              <div 
-                onClick={() => setVaultCategoryFilter('images')}
-                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
-                  vaultCategoryFilter === 'images' 
-                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
-                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
-                }`}
-              >
-                <div>
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Images</div>
-                  <div className="text-xl font-bold text-white mt-0.5">{allVaultImages.length}</div>
-                </div>
-                <ImageIcon size={20} className={vaultCategoryFilter === 'images' ? 'text-white' : 'text-neutral-500'} />
-              </div>
-
-              <div 
-                onClick={() => setVaultCategoryFilter('videos')}
-                className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
-                  vaultCategoryFilter === 'videos' 
-                    ? 'bg-neutral-900 border-white text-white shadow-sm' 
-                    : 'bg-black border-neutral-800 text-neutral-400 hover:border-neutral-700'
-                }`}
-              >
-                <div>
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">Videos</div>
-                  <div className="text-xl font-bold text-white mt-0.5">{allVaultVideos.length}</div>
-                </div>
-                <Video size={20} className={vaultCategoryFilter === 'videos' ? 'text-white' : 'text-neutral-500'} />
-              </div>
-
-              {unlinkedVaultCount > 0 && (
-                <div 
-                  onClick={() => setVaultCategoryFilter('unlinked')}
-                  className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
-                    vaultCategoryFilter === 'unlinked' 
-                      ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-sm' 
-                      : 'bg-black border-neutral-800 text-neutral-400 hover:border-amber-500/40'
-                  }`}
-                >
-                  <div>
-                    <div className="text-[11px] font-medium uppercase tracking-wider text-amber-400/90">Unlinked</div>
-                    <div className="text-xl font-bold text-amber-300 mt-0.5">{unlinkedVaultCount}</div>
-                  </div>
-                  <Link2Off size={20} className={vaultCategoryFilter === 'unlinked' ? 'text-amber-300' : 'text-amber-500/60'} />
-                </div>
-              )}
+            {/* Category filters: one scrollable row on phones */}
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-3 px-3 sm:mx-0 sm:px-0 sm:flex-wrap">
+              {[
+                { key: 'all', label: 'All', count: allVaultUnified.length, icon: HardDrive },
+                { key: 'documents', label: 'Documents', count: allVaultDocs.length, icon: FileText },
+                { key: 'audio', label: 'Voice memos', count: allVaultAudios.length, icon: Volume2 },
+                { key: 'images', label: 'Images', count: allVaultImages.length, icon: ImageIcon },
+                { key: 'videos', label: 'Videos', count: allVaultVideos.length, icon: Video },
+                ...(unlinkedVaultCount > 0 ? [{ key: 'unlinked', label: 'Not in any task', count: unlinkedVaultCount, icon: Link2Off, warn: true }] : []),
+              ].map(({ key, label, count, icon: Icon, warn }) => {
+                const on = vaultCategoryFilter === key;
+                return (
+                  <button
+                    key={key}
+                    onClick={() => setVaultCategoryFilter(key)}
+                    aria-pressed={on}
+                    className={`h-9 shrink-0 inline-flex items-center gap-2 px-3 rounded-full border text-[13px] font-medium transition ${
+                      on
+                        ? (warn ? 'bg-amber-400 text-black border-amber-400' : 'bg-white text-black border-white')
+                        : (warn ? 'border-amber-500/30 text-amber-300 hover:bg-amber-500/10' : 'border-neutral-800 text-neutral-300 hover:text-white hover:border-neutral-600')
+                    }`}
+                  >
+                    <Icon size={14} />
+                    <span>{label}</span>
+                    <span className={`tabular-nums text-xs ${on ? 'opacity-60' : 'text-neutral-500'}`}>{count}</span>
+                  </button>
+                );
+              })}
             </div>
 
-            {/* Vault Filter & Search Toolbar */}
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-black border border-neutral-800 p-3 rounded-xl">
-              
-              {/* Search Box */}
-              <div className="relative flex-1 min-w-[200px]">
-                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
-                <input 
+            {/* Search, sort, view */}
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
+                <input
                   type="text"
                   value={vaultSearchQuery}
                   onChange={(e) => setVaultSearchQuery(e.target.value)}
-                  placeholder="Search assets by file name, task, or type..."
-                  className="w-full bg-neutral-950 border border-neutral-800 rounded-lg pl-9 pr-8 py-2 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-white transition"
+                  placeholder="Search by file or task name"
+                  className="w-full h-10 bg-neutral-950 border border-neutral-800 rounded-xl pl-9 pr-9 text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-neutral-500 transition"
                 />
                 {vaultSearchQuery && (
-                  <button 
+                  <button
                     onClick={() => setVaultSearchQuery('')}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-white"
+                    aria-label="Clear search"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 h-7 w-7 flex items-center justify-center rounded-md text-neutral-500 hover:text-white"
                   >
-                    <X size={13} />
+                    <X size={14} />
                   </button>
                 )}
               </div>
 
-              {/* Sort & View Mode */}
-              <div className="flex items-center gap-2 shrink-0">
-                <select
-                  value={vaultSortBy}
-                  onChange={(e) => setVaultSortBy(e.target.value)}
-                  className="bg-neutral-950 border border-neutral-800 rounded-lg px-2.5 py-1.5 text-xs text-neutral-300 focus:outline-none focus:border-white cursor-pointer"
+              <select
+                value={vaultSortBy}
+                onChange={(e) => setVaultSortBy(e.target.value)}
+                aria-label="Sort"
+                className="h-10 shrink-0 bg-neutral-950 border border-neutral-800 rounded-xl px-2.5 text-[13px] text-neutral-300 focus:outline-none focus:border-neutral-500 cursor-pointer [color-scheme:dark]"
+              >
+                <option value="newest">Newest</option>
+                <option value="oldest">Oldest</option>
+                <option value="name">Name</option>
+              </select>
+
+              <div className="hidden sm:flex h-10 shrink-0 items-center bg-neutral-950 border border-neutral-800 rounded-xl p-1">
+                <button
+                  onClick={() => setVaultViewMode('grid')}
+                  aria-label="Grid view"
+                  aria-pressed={vaultViewMode === 'grid'}
+                  className={`h-full px-2 rounded-lg transition ${vaultViewMode === 'grid' ? 'bg-neutral-800 text-white' : 'text-neutral-500 hover:text-white'}`}
                 >
-                  <option value="newest">Newest First</option>
-                  <option value="oldest">Oldest First</option>
-                  <option value="name">Name (A–Z)</option>
-                </select>
-
-                <div className="flex items-center bg-neutral-950 border border-neutral-800 rounded-lg p-0.5">
-                  <button
-                    onClick={() => setVaultViewMode('grid')}
-                    className={`p-1.5 rounded transition ${vaultViewMode === 'grid' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'}`}
-                    title="Grid View"
-                  >
-                    <LayoutGrid size={13} />
-                  </button>
-                  <button
-                    onClick={() => setVaultViewMode('list')}
-                    className={`p-1.5 rounded transition ${vaultViewMode === 'list' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'}`}
-                    title="List View"
-                  >
-                    <List size={13} />
-                  </button>
-                </div>
+                  <LayoutGrid size={15} />
+                </button>
+                <button
+                  onClick={() => setVaultViewMode('list')}
+                  aria-label="List view"
+                  aria-pressed={vaultViewMode === 'list'}
+                  className={`h-full px-2 rounded-lg transition ${vaultViewMode === 'list' ? 'bg-neutral-800 text-white' : 'text-neutral-500 hover:text-white'}`}
+                >
+                  <List size={15} />
+                </button>
               </div>
-
             </div>
+
+            {vaultCategoryFilter === 'unlinked' && unlinkedVaultCount > 0 && (
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-amber-500/20 bg-amber-500/5 text-xs text-amber-200/90">
+                <span>These files aren't attached to any task. Link them to a task, or remove them to free up space.</span>
+                <ConfirmDeleteButton
+                  onConfirm={handlePurgeUnlinkedAssets}
+                  title="Permanently remove all of these files"
+                  confirmTitle="Tap again to remove them all for good"
+                  confirmText="Remove all?"
+                  defaultText="Remove all"
+                  showText={true}
+                  className="h-8 shrink-0 px-3 rounded-lg border border-amber-500/30 text-amber-200 hover:bg-red-500/15 hover:text-red-300 hover:border-red-500/40 text-xs font-medium transition flex items-center"
+                  confirmClassName="h-8 shrink-0 px-3 rounded-lg bg-red-600 text-white border border-red-500 text-xs font-semibold transition flex items-center"
+                  iconSize={13}
+                />
+              </div>
+            )}
 
             {/* Asset Items Display */}
             {filteredAndSortedVaultItems.length > 0 ? (
               vaultViewMode === 'grid' ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-4">
                   {filteredAndSortedVaultItems.map((item, idx) => (
                     <VaultAssetCard 
                       key={item.id || item.url || idx}
@@ -4309,15 +4457,17 @@ export default function App() {
                 </div>
               )
             ) : (
-              <div className="bg-black border border-dashed border-neutral-800 rounded-2xl p-16 flex flex-col items-center justify-center text-center gap-3">
-                <HardDrive size={36} className="text-neutral-600" />
-                <h4 className="font-semibold text-white text-base">No assets found</h4>
-                <p className="text-xs text-neutral-400 max-w-sm">
+              <div className="border border-dashed border-neutral-800 rounded-2xl px-6 py-14 flex flex-col items-center justify-center text-center gap-2">
+                <HardDrive size={30} className="text-neutral-700 mb-1" />
+                <h4 className="font-semibold text-white text-base">
+                  {vaultSearchQuery ? 'Nothing matches' : vaultCategoryFilter === 'all' ? 'Your Vault is empty' : 'Nothing here yet'}
+                </h4>
+                <p className="text-sm text-neutral-500 max-w-sm">
                   {vaultSearchQuery 
                     ? `No assets match your search "${vaultSearchQuery}". Try clearing the search query.`
                     : vaultCategoryFilter === 'unlinked'
                     ? "All vault assets are currently linked to active tasks!"
-                    : "Your vault is empty. Upload files or record memos to get started."}
+                    : "Files you attach to tasks are kept here. You can also upload, record, or drop files anywhere on this page."}
                 </p>
                 {vaultSearchQuery && (
                   <button 
@@ -4384,8 +4534,8 @@ export default function App() {
             {/* Header */}
             <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
               <div>
-                <h3 className="font-bold text-base text-white">Add Reference from Vault</h3>
-                <p className="text-xs text-neutral-400 mt-0.5">Select any existing file or recording to link to this task</p>
+                <h3 className="font-bold text-base text-white">Attach from the Vault</h3>
+                <p className="text-xs text-neutral-400 mt-0.5">Pick a file or recording to attach to this task.</p>
               </div>
               <button 
                 onClick={() => setIsVaultPickerOpen(false)}
@@ -4422,7 +4572,7 @@ export default function App() {
                         <span className="font-medium text-white truncate">{doc.name}</span>
                         {doc.sourceTask && <span className="text-[10px] text-neutral-500 truncate">from {doc.sourceTask}</span>}
                       </div>
-                      <span className="text-[11px] text-indigo-400 font-semibold shrink-0 ml-2 group-hover:underline">+ Link</span>
+                      <span className="text-xs text-neutral-400 group-hover:text-white font-medium shrink-0 ml-2 transition">Attach</span>
                     </button>
                   ))}
 
@@ -4454,8 +4604,8 @@ export default function App() {
                       {assetUrl(img)
                         ? <img src={assetUrl(img)} alt="" loading="lazy" className="w-full h-full object-cover" />
                         : <div className="w-full h-full flex items-center justify-center text-[10px] text-neutral-500 bg-neutral-900">In Drive</div>}
-                      <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex items-center justify-center text-xs font-bold text-white transition">
-                        + Link
+                      <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex items-center justify-center text-xs font-semibold text-white transition">
+                        Attach
                       </div>
                     </div>
                   ))}
@@ -4509,7 +4659,7 @@ export default function App() {
                         <span className="font-medium text-white truncate">{aud.name || 'Voice Memo'} {aud.duration > 0 ? `(${aud.duration}s)` : ''}</span>
                         {aud.sourceTask && <span className="text-[10px] text-neutral-500 truncate">from {aud.sourceTask}</span>}
                       </div>
-                      <span className="text-[11px] text-indigo-400 font-semibold shrink-0 ml-2 group-hover:underline">+ Link</span>
+                      <span className="text-xs text-neutral-400 group-hover:text-white font-medium shrink-0 ml-2 transition">Attach</span>
                     </button>
                   ))}
 
@@ -4597,7 +4747,7 @@ export default function App() {
                             : 'bg-white text-black hover:bg-neutral-200'
                         }`}
                       >
-                        {isAlreadyLinked ? 'Already Linked' : '+ Link to Task'}
+                        {isAlreadyLinked ? 'Already attached' : 'Attach'}
                       </button>
                     </div>
                   );
@@ -4815,7 +4965,11 @@ export default function App() {
           <div className="border-2 border-dashed border-neutral-500 rounded-3xl px-10 py-12 text-center bg-neutral-950/80">
             <Upload size={28} className="mx-auto text-white mb-3" />
             <p className="text-white font-semibold">
-              {activeTab === 'vault' ? 'Drop to add to the Vault' : 'Drop to attach to a new task'}
+              {activeTab === 'vault'
+                ? 'Drop to add to the Vault'
+                : activeTab === 'workstation' && tasks.some(t => t.id === selectedTaskId)
+                  ? `Drop to attach to "${tasks.find(t => t.id === selectedTaskId)?.title}"`
+                  : 'Drop to attach to a new task'}
             </p>
             <p className="text-xs text-neutral-400 mt-1">Images, PDFs, documents, audio</p>
           </div>

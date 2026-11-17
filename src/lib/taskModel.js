@@ -130,8 +130,30 @@ export function normalizeTag(raw) {
     .replace(/^#+/, '')
     .toLowerCase()
     .replace(/\s+/g, '-')
-    .replace(/[^\p{L}\p{N}_-]/gu, '')
+    .replace(/[^\p{L}\p{M}\p{N}_-]/gu, '')
     .slice(0, 32);
+}
+
+// A #tag starts a word: "#home", "(#dev)"; not "site.com/#section", "C#" or "issue #12"
+const HASHTAG_RE = /(^|[\s([{,;])#([\p{L}\p{M}\p{N}_-]+)/gu;
+const URL_RE = /\b(?:https?:\/\/|www\.)\S+/gi;
+
+/** Tags typed while capturing, normalised like tags added in the Workstation. */
+export function extractHashtags(text) {
+  const withoutLinks = String(text || '').replace(URL_RE, ' ');
+  const tags = [];
+  for (const m of withoutLinks.matchAll(HASHTAG_RE)) {
+    const tag = normalizeTag(m[2]);
+    if (tag && !/^\d+$/.test(tag)) tags.push(tag); // "#12" is a number, not a tag
+  }
+  return [...new Set(tags)];
+}
+
+/** "Fix the sink #home #urgent" → "Fix the sink" (tags in the middle stay as written). */
+export function stripTrailingHashtags(title) {
+  const text = String(title || '');
+  const stripped = text.replace(/(?:\s+#[\p{L}\p{M}\p{N}_-]*[\p{L}_-][\p{L}\p{M}\p{N}_-]*)+\s*$/u, '').trim();
+  return stripped || text.trim(); // a title that's only tags keeps them
 }
 
 // ── Recurring tasks ──

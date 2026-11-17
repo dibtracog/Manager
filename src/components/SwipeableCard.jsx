@@ -16,6 +16,11 @@ export function SwipeableCard({ children, onSwipeRight, onSwipeLeft, rightLabel 
   const [phase, setPhase] = useState('idle'); // 'idle' | 'dragging' | 'settling' | 'leaving'
 
   const threshold = () => Math.min(120, (ref.current?.offsetWidth || 300) * 0.33);
+  // A tick when the swipe passes the point where letting go will count (Android; iPhones ignore it)
+  const crossed = useRef(false);
+  const buzz = (pattern) => {
+    try { navigator.vibrate?.(pattern); } catch { /* not supported */ }
+  };
 
   const onPointerDown = (e) => {
     if (e.pointerType !== 'touch' || phase === 'leaving') return;
@@ -38,7 +43,14 @@ export function SwipeableCard({ children, onSwipeRight, onSwipeLeft, rightLabel 
         return;
       }
     }
-    if (g.axis === 'x') setDx(mx);
+    if (g.axis === 'x') {
+      setDx(mx);
+      const past = Math.abs(mx) > threshold();
+      if (past !== crossed.current) {
+        crossed.current = past;
+        if (past) buzz(12);
+      }
+    }
   };
 
   const finish = (e) => {
@@ -46,9 +58,11 @@ export function SwipeableCard({ children, onSwipeRight, onSwipeLeft, rightLabel 
     gesture.current = null;
     if (!g || g.axis !== 'x' || (e && e.pointerId !== g.id)) return;
     suppressClick.current = true;
+    crossed.current = false;
     const width = ref.current?.offsetWidth || 300;
     const action = dx > threshold() ? onSwipeRight : dx < -threshold() ? onSwipeLeft : null;
     if (action) {
+      buzz(22);
       setPhase('leaving');
       setDx(dx > 0 ? width : -width);
       setTimeout(() => {

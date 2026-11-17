@@ -16,53 +16,9 @@ import {
   Minus
 } from 'lucide-react';
 
-// Inline Markdown formatter for text elements
-export function formatInlineMarkdown(text) {
-  if (!text) return text;
-  const parts = [];
-  let remaining = text;
-  let key = 0;
-
-  while (remaining) {
-    const codeMatch = remaining.match(/^`([^`]+)`/);
-    if (codeMatch) {
-      parts.push(<code key={key++} className="bg-neutral-900 text-neutral-200 px-1.5 py-0.5 rounded font-mono text-xs border border-neutral-800">{codeMatch[1]}</code>);
-      remaining = remaining.substring(codeMatch[0].length);
-      continue;
-    }
-    const boldMatch = remaining.match(/^\*\*([^*]+)\*\*/);
-    if (boldMatch) {
-      parts.push(<strong key={key++} className="text-white font-bold">{boldMatch[1]}</strong>);
-      remaining = remaining.substring(boldMatch[0].length);
-      continue;
-    }
-    const italicMatch = remaining.match(/^\*([^*]+)\*/);
-    if (italicMatch) {
-      parts.push(<em key={key++} className="text-neutral-300 italic">{italicMatch[1]}</em>);
-      remaining = remaining.substring(italicMatch[0].length);
-      continue;
-    }
-    const strikeMatch = remaining.match(/^~~([^~]+)~~/);
-    if (strikeMatch) {
-      parts.push(<del key={key++} className="line-through text-neutral-500">{strikeMatch[1]}</del>);
-      remaining = remaining.substring(strikeMatch[0].length);
-      continue;
-    }
-
-    const nextSpecial = remaining.search(/[`*_~]/);
-    if (nextSpecial === -1) {
-      parts.push(remaining);
-      break;
-    } else if (nextSpecial === 0) {
-      parts.push(remaining[0]);
-      remaining = remaining.substring(1);
-    } else {
-      parts.push(remaining.substring(0, nextSpecial));
-      remaining = remaining.substring(nextSpecial);
-    }
-  }
-  return parts;
-}
+// Inline Markdown (bold, italic, code, links…) shared with the feed preview
+import { formatInlineMarkdown } from '../lib/inlineMarkdown.jsx';
+export { formatInlineMarkdown };
 
 // Obsidian-Grade Live Preview Scratchpad (Updates in real time; active line shows raw markdown; inactive lines show styled preview; NO horizontal rules under headings)
 export function ObsidianLiveEditor({ value, onChange }) {
@@ -334,7 +290,7 @@ export function ObsidianLiveEditor({ value, onChange }) {
               toggleCheckbox(idx);
             }}
             onClick={(e) => e.stopPropagation()}
-            className="mt-1 h-3.5 w-3.5 rounded border-neutral-700 bg-black text-white cursor-pointer accent-white"
+            className="check mt-0.5"
           />
           <span className={`text-xs sm:text-sm leading-relaxed transition ${isChecked ? 'line-through text-neutral-500' : 'text-neutral-200 group-hover:text-white'}`}>
             {formatInlineMarkdown(checkMatch[3])}
@@ -399,116 +355,72 @@ export function ObsidianLiveEditor({ value, onChange }) {
   };
 
   return (
-    <div className="flex flex-col gap-2 pt-2 border-t border-neutral-800/80">
+    <div className="flex flex-col gap-2 pt-4 border-t border-neutral-800/70">
       
-      {/* Obsidian Header Toolbar */}
-      <div className="flex items-center justify-between gap-2 flex-wrap pb-1">
-        
-        {/* Left: Live Status & Source Mode Switcher */}
-        <div className="flex items-center gap-3">
-          <div className="flex items-center bg-neutral-950 p-1 rounded-xl border border-neutral-800 text-xs">
+      {/* Header: label, formatting, preview / markdown switch */}
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-baseline gap-2">
+          <h3 className="text-sm font-semibold text-white">Notes</h3>
+          {words > 0 && <span className="text-[11px] text-neutral-600 tabular-nums">{words} word{words === 1 ? '' : 's'}</span>}
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          <div className="flex items-center bg-black p-0.5 rounded-lg border border-neutral-800 text-[12px]" role="tablist" aria-label="Notes view">
             <button
+              role="tab"
+              aria-selected={!isFullSourceMode}
               onClick={() => setIsFullSourceMode(false)}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg font-semibold transition ${
-                !isFullSourceMode ? 'bg-white text-black shadow' : 'text-neutral-400 hover:text-white'
+              className={`flex items-center gap-1.5 h-7 px-2.5 rounded-md font-medium transition ${
+                !isFullSourceMode ? 'bg-neutral-800 text-white' : 'text-neutral-500 hover:text-white'
               }`}
-              title="Obsidian Live Preview: Active line is raw source; inactive lines are rendered output"
+              title="Formatted view: click a line to edit it"
             >
               <Eye size={12} />
-              <span>Live Preview</span>
+              <span>Preview</span>
             </button>
             <button
+              role="tab"
+              aria-selected={isFullSourceMode}
               onClick={() => setIsFullSourceMode(true)}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg font-semibold transition ${
-                isFullSourceMode ? 'bg-white text-black shadow' : 'text-neutral-400 hover:text-white'
+              className={`flex items-center gap-1.5 h-7 px-2.5 rounded-md font-medium transition ${
+                isFullSourceMode ? 'bg-neutral-800 text-white' : 'text-neutral-500 hover:text-white'
               }`}
-              title="Full Raw Markdown Editor"
+              title="Edit the raw Markdown"
             >
               <Pencil size={12} />
-              <span>Source</span>
+              <span>Markdown</span>
             </button>
           </div>
-
-          <div className="text-[11px] text-neutral-500 font-mono hidden sm:inline">
-            {words} words • {chars} chars
-          </div>
         </div>
-
-        {/* Right: Formatting Tools */}
-        <div className="flex items-center gap-1 bg-neutral-950 p-1 rounded-xl border border-neutral-800 text-neutral-400">
-          <button 
-            onClick={() => insertToolbarFormat('**', '**', 'bold')} 
-            title="Bold (Ctrl+B)" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Bold size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('*', '*', 'italic')} 
-            title="Italic (Ctrl+I)" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Italic size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('# ', '', 'Heading 1')} 
-            title="Heading 1" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Heading1 size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('## ', '', 'Heading 2')} 
-            title="Heading 2" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Heading2 size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('- [ ] ', '', 'New task')} 
-            title="Task Checklist" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <CheckSquare size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('- ', '', 'List item')} 
-            title="Bullet List" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <List size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('1. ', '', 'Numbered item')} 
-            title="Numbered List" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <ListOrdered size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('> ', '', 'Quote')} 
-            title="Blockquote" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Quote size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('`', '`', 'code')} 
-            title="Inline Code" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Code size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('\n---\n', '', '')} 
-            title="Divider" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Minus size={13} />
-          </button>
-        </div>
-
       </div>
+      {!isFullSourceMode && (
+        <div className="-ml-1.5 flex items-center flex-wrap text-neutral-500" role="toolbar" aria-label="Formatting">
+            {[
+              { icon: Bold, title: 'Bold', run: () => insertToolbarFormat('**', '**', 'bold') },
+              { icon: Italic, title: 'Italic', run: () => insertToolbarFormat('*', '*', 'italic') },
+              { icon: Heading1, title: 'Heading', run: () => insertToolbarFormat('# ', '', 'Heading 1') },
+              { icon: Heading2, title: 'Subheading', run: () => insertToolbarFormat('## ', '', 'Heading 2') },
+              { icon: CheckSquare, title: 'Checklist item', run: () => insertToolbarFormat('- [ ] ', '', 'New task') },
+              { icon: List, title: 'Bullet list', run: () => insertToolbarFormat('- ', '', 'List item') },
+              { icon: ListOrdered, title: 'Numbered list', run: () => insertToolbarFormat('1. ', '', 'Numbered item') },
+              { icon: Quote, title: 'Quote', run: () => insertToolbarFormat('> ', '', 'Quote') },
+              { icon: Code, title: 'Code', run: () => insertToolbarFormat('`', '`', 'code') },
+              { icon: Minus, title: 'Divider', run: () => insertToolbarFormat('\n---\n', '', '') },
+            ].map(({ icon: Icon, title, run }) => (
+              <button
+                key={title}
+                type="button"
+                onClick={run}
+                title={title}
+                aria-label={title}
+                disabled={isFullSourceMode}
+                className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-neutral-900 hover:text-white transition disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-neutral-500"
+              >
+                <Icon size={14} />
+              </button>
+            ))}
+          </div>
+      )}
 
       {/* Editor Body */}
       {isFullSourceMode ? (
@@ -518,11 +430,11 @@ export function ObsidianLiveEditor({ value, onChange }) {
           onChange={(e) => onChange(e.target.value)}
           placeholder="Type markdown notes, thoughts, checklists (- [ ]), or headings (#)..."
           rows={10}
-          className="w-full bg-neutral-950 text-white placeholder-neutral-600 text-xs sm:text-sm p-4 rounded-xl border border-neutral-800 focus:outline-none focus:border-white leading-relaxed resize-none font-mono"
+          className="w-full bg-black text-white placeholder-neutral-600 text-[13px] p-4 rounded-xl border border-neutral-800 focus:outline-none focus:border-neutral-500 leading-relaxed resize-y min-h-[220px] font-mono"
         />
       ) : (
         <div 
-          className="w-full bg-neutral-950 min-h-[220px] max-h-[460px] overflow-y-auto p-4 rounded-xl border border-neutral-800 flex flex-col gap-0.5"
+          className="w-full bg-black min-h-[160px] max-h-[60vh] overflow-y-auto p-4 rounded-xl border border-neutral-800 hover:border-neutral-700 transition flex flex-col gap-0.5 cursor-text"
           onClick={(e) => {
             // If clicking empty container padding at bottom, focus last line or append
             if (e.target === e.currentTarget) {
@@ -542,7 +454,7 @@ export function ObsidianLiveEditor({ value, onChange }) {
             if (isActive) {
               return (
                 <div key={idx} className="w-full py-0.5 flex items-center gap-2">
-                  <span className="text-[10px] text-neutral-600 font-mono select-none w-5 text-right shrink-0">
+                  <span className="text-[10px] text-neutral-600 font-mono select-none w-5 text-right shrink-0 hidden sm:block">
                     {idx + 1}
                   </span>
                   <input
@@ -566,7 +478,7 @@ export function ObsidianLiveEditor({ value, onChange }) {
 
             return (
               <div key={idx} className="w-full group/line flex items-start gap-2">
-                <span className="text-[10px] text-neutral-700 font-mono select-none w-5 text-right shrink-0 opacity-0 group-hover/line:opacity-100 transition pt-1">
+                <span className="text-[10px] text-neutral-700 font-mono select-none w-5 text-right shrink-0 hidden sm:block opacity-0 group-hover/line:opacity-100 transition pt-1">
                   {idx + 1}
                 </span>
                 <div className="flex-1 min-w-0">
