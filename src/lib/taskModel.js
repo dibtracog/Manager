@@ -81,6 +81,46 @@ export function isPinned(task) {
   return Boolean(task?.pinnedAt);
 }
 
+/**
+ * A waiting/snoozed task whose resume date has passed goes back to Active
+ * (otherwise the Workstation would keep showing "Waiting" after it returned).
+ * Returns the updated task, or the same object when nothing changes.
+ */
+export function resumeIfDue(task, now = Date.now()) {
+  if (task?.state !== TASK_STATES.waiting || !task.resumeAt || task.resumeAt > now) return task;
+  return { ...task, state: TASK_STATES.active, resumeAt: null, waitingOn: '', snoozed: false, lastInteractedAt: task.resumeAt };
+}
+
+// ── Snooze (a one-tap "Waiting until …") ──
+
+/** Snooze presets relative to `now` (local time). Each: { key, label, until }. */
+export function snoozeOptions(now = Date.now()) {
+  const at = (daysAhead, hour) => {
+    const d = new Date(now);
+    d.setDate(d.getDate() + daysAhead);
+    d.setHours(hour, 0, 0, 0);
+    return d.getTime();
+  };
+  const options = [];
+  const laterToday = now + 3 * 60 * 60 * 1000;
+  if (new Date(laterToday).getDate() === new Date(now).getDate() && new Date(now).getHours() < 20) {
+    options.push({ key: 'later', label: 'Later today', until: laterToday });
+  }
+  options.push({ key: 'tomorrow', label: 'Tomorrow', until: at(1, 8) });
+  const day = new Date(now).getDay(); // 0 = Sun … 6 = Sat
+  if (day >= 1 && day <= 4) {
+    options.push({ key: 'weekend', label: 'This weekend', until: at(6 - day, 9) });
+  }
+  const daysToMonday = ((8 - day) % 7) || 7;
+  options.push({ key: 'next-week', label: 'Next week', until: at(daysToMonday, 8) });
+  return options;
+}
+
+/** The task snoozed until `until`: hidden from the feed, back as Active then. */
+export function snoozeTask(task, until) {
+  return { ...task, state: TASK_STATES.waiting, resumeAt: until, snoozed: true };
+}
+
 // ── Tags ──
 
 /** "#Home Repair" → "home-repair" */
@@ -194,6 +234,36 @@ export function stripTaskMedia(task) {
   }
   if (isLocal(out.videoLink)) out.videoLink = '';
   return out;
+}
+
+/**
+ * Repairs attachments whose id differs from their Vault entry (older "Append"
+ * voice memos got two different ids). Matches by local file URL, which is the
+ * same for identical stored content, and adopts the Vault id.
+ * Returns a Map of taskId → fixed task (only tasks that changed).
+ */
+export function relinkAttachmentIds(tasks, vaultAssets) {
+  const vaultIds = new Set(vaultAssets.map(v => v.id));
+  const vaultIdByUrl = new Map(
+    vaultAssets.filter(v => typeof v.url === 'string' && v.url.startsWith('blob:')).map(v => [v.url, v.id])
+  );
+  const fixes = new Map();
+  for (const task of tasks) {
+    let changed = false;
+    const out = { ...task };
+    for (const key of MEDIA_LIST_KEYS) {
+      if (!Array.isArray(task[key])) continue;
+      out[key] = task[key].map(item => {
+        if (!item || vaultIds.has(item.id)) return item;
+        const vaultId = vaultIdByUrl.get(item.url);
+        if (!vaultId) return item;
+        changed = true;
+        return { ...item, id: vaultId };
+      });
+    }
+    if (changed) fixes.set(task.id, out);
+  }
+  return fixes;
 }
 
 // ── Merge ──

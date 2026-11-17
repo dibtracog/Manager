@@ -43,7 +43,8 @@ import {
   ChevronLeft,
   ListTodo,
   Repeat,
-  FolderKanban
+  FolderKanban,
+  Clock
 } from 'lucide-react';
 import { 
   getAllTasksFromDB, 
@@ -76,10 +77,13 @@ import {
 } from './lib/cloud.js';
 import { rememberProviderToken, isDriveTokenUsable, onDriveTokenChange } from './lib/driveToken.js';
 import { getKeepFilesOffline, setKeepFilesOffline } from './lib/settings.js';
+import { getStorageStatus, requestPersistentStorage, requestPersistenceQuietly, formatStorage } from './lib/storageStatus.js';
 import { DriveAuthError } from './lib/googleDrive.js';
 import { GoogleIcon } from './components/GoogleIcon.jsx';
 import { readFilesAsAssets } from './lib/media.js';
 import { CloudFilePlaceholder } from './components/CloudFilePlaceholder.jsx';
+import { SnoozeMenu, formatSnoozeUntil } from './components/SnoozeMenu.jsx';
+import { SwipeableCard } from './components/SwipeableCard.jsx';
 import { ConfirmDeleteButton } from './components/ConfirmDeleteButton.jsx';
 
 // Loaded on demand (code-split) so the first open only downloads what the feed needs
@@ -117,6 +121,10 @@ import {
   isRepeatDue,
   reopenRepeatingTask,
   normalizeTag,
+  resumeIfDue,
+  snoozeOptions,
+  snoozeTask,
+  relinkAttachmentIds,
 } from './lib/taskModel.js';
 
 // Completing a task with at least this much local media offers to remove it
@@ -229,9 +237,15 @@ export default function App() {
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const userRef = useRef(null);
 
+  // Storage on this device (shown in Settings)
+  const [storageStatus, setStorageStatus] = useState(null);
+  const refreshStorageStatus = () => getStorageStatus().then(setStorageStatus).catch(() => {});
+
   // Load tasks & vault assets on mount from IndexedDB
   useEffect(() => {
     async function loadData() {
+      // Ask the browser not to clear our data under storage pressure / inactivity
+      requestPersistenceQuietly().then(refreshStorageStatus);
       // Moves legacy base64 media into the blob store and drops unused files
       await prepareStorage();
       const data = await getAllTasksFromDB();
@@ -1029,6 +1043,23 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // Home-screen shortcuts / links: /?action=new focuses capture, /?action=voice starts recording
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const action = params.get('action');
+    if (!action) return;
+    params.delete('action');
+    const rest = params.toString();
+    // Clean the URL so a reload doesn't repeat the action
+    window.history.replaceState(null, '', window.location.pathname + (rest ? `?${rest}` : '') + window.location.hash);
+    if (action === 'new') {
+      focusCapture();
+    } else if (action === 'voice') {
+      setActiveTab('feed');
+      startRecording();
+    }
+  }, []);
+
   // Drag files anywhere: attaches to the capture draft (or uploads straight to the Vault on that tab)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dropTargetRef = useRef({ activeTab });
@@ -1129,24 +1160,23 @@ export default function App() {
           ? target.audios
           : (target.audioUrl ? [{ id: 'audio-legacy-' + target.id, name: 'Voice Memo', url: target.audioUrl, duration: target.audioDuration || 1, createdAt: target.createdAt || Date.now() }] : []);
 
-        const appendedAudios = audioDraft ? [
-          ...existingAudios,
-          {
-            id: 'audio-' + Date.now(),
-            name: `Voice Memo ${existingAudios.length + 1}`,
-            url: audioDraft.url,
-            duration: audioDraft.duration,
-            createdAt: Date.now()
-          }
-        ] : existingAudios;
+        // One memo object for both the task and the Vault, so they share an id
+        // (they used to get two different ids, which broke linking and backup).
+        const newMemo = audioDraft ? {
+          id: 'audio-' + Date.now(),
+          name: `Voice Memo ${existingAudios.length + 1}`,
+          url: audioDraft.url,
+          duration: audioDraft.duration,
+          createdAt: Date.now()
+        } : null;
+        const appendedAudios = newMemo ? [...existingAudios, newMemo] : existingAudios;
 
-        const updated = {
+        let updated = {
           ...target,
           lastInteractedAt: Date.now(),
-          description: target.description 
+          description: target.description
             ? `${target.description}\n\n${inputText.trim()}`
             : inputText.trim(),
-          subtasks: [...(target.subtasks || []), ...subtasksDraft],
           images: [...(target.images || []), ...imagesDraft],
           documents: [...(target.documents || []), ...docsDraft],
           videoLink: videoLinkDraft.trim() || target.videoLink,
@@ -1154,12 +1184,19 @@ export default function App() {
           audioUrl: appendedAudios[0]?.url || null,
           audioDuration: appendedAudios[0]?.duration || 0
         };
+        // New steps: into the last phase for phased tasks (flat list otherwise)
+        if (subtasksDraft.length) {
+          const phases = getTaskPhases(target);
+          updated = phases.length > 0 && target.phases?.length
+            ? withPhases(updated, phases.map((p, i) => (i === phases.length - 1 ? { ...p, subtasks: [...(p.subtasks || []), ...subtasksDraft] } : p)))
+            : { ...updated, subtasks: [...(target.subtasks || []), ...subtasksDraft] };
+        }
         commitTask(appendTaskId, () => updated);
 
         // Register to Vault
         for (const doc of docsDraft) await registerAssetToVault(doc, target.title);
         for (const img of imagesDraft) await registerAssetToVault(img, target.title);
-        if (audioDraft) await registerAssetToVault({ id: 'audio-' + Date.now(), name: `Voice Memo`, url: audioDraft.url, duration: audioDraft.duration }, target.title);
+        if (newMemo) await registerAssetToVault(newMemo, target.title);
 
         resetInputs();
         return;
@@ -1236,6 +1273,26 @@ export default function App() {
       action: {
         label: 'Undo',
         onClick: () => commitTask(taskId, t => ({ ...t, downvotes: before.downvotes || 0, lastInteractedAt: before.lastInteractedAt })),
+      },
+    });
+  };
+
+  // Snooze: hide from the feed until a time, then it comes back as Active (undoable)
+  const [snoozeMenu, setSnoozeMenu] = useState(null); // { taskId, anchorEl }
+  const handleSnooze = (taskId, until) => {
+    const before = tasksRef.current.find(t => t.id === taskId);
+    if (!before) return;
+    setSnoozeMenu(null);
+    commitTask(taskId, t => snoozeTask(t, until));
+    toast.info(`Snoozed "${before.title}" until ${formatSnoozeUntil(until)}`, {
+      action: {
+        label: 'Undo',
+        onClick: () => commitTask(taskId, t => ({
+          ...t,
+          state: before.state,
+          resumeAt: before.resumeAt || null,
+          snoozed: before.snoozed || false,
+        })),
       },
     });
   };
@@ -1429,10 +1486,24 @@ export default function App() {
   // every 5 minutes and whenever the tab becomes visible, via scoringNow)
   useEffect(() => {
     const now = Date.now();
-    if (!tasks.some(t => isRepeatDue(t, now))) return;
-    const reopened = commitTasks(t => (isRepeatDue(t, now) ? reopenRepeatingTask(t, now) : t));    if (reopened.length === 1) toast.info(`"${reopened[0].title}" is back for its next round`);
-    else if (reopened.length > 1) toast.info(`${reopened.length} repeating tasks are back in your feed`);
+    if (tasks.some(t => isRepeatDue(t, now))) {
+      const reopened = commitTasks(t => (isRepeatDue(t, now) ? reopenRepeatingTask(t, now) : t));
+      if (reopened.length === 1) toast.info(`"${reopened[0].title}" is back for its next round`);
+      else if (reopened.length > 1) toast.info(`${reopened.length} repeating tasks are back in your feed`);
+    }
+    // Waiting / snoozed tasks whose date has passed become Active again
+    if (tasks.some(t => resumeIfDue(t, now) !== t)) {
+      commitTasks(t => resumeIfDue(t, now));
+    }
   }, [tasks, scoringNow]);
+
+  // Repair attachments whose id doesn't match their Vault entry (older
+  // appended voice memos), so they show as linked and load on other devices.
+  useEffect(() => {
+    if (!tasks.length || !vaultAssets.length) return;
+    const fixes = relinkAttachmentIds(tasks, vaultAssets);
+    if (fixes.size) commitTasks(t => fixes.get(t.id) || t);
+  }, [tasks, vaultAssets]);
 
   // Pinned tasks are always shown first (oldest pin on top) and don't use up
   // ranked slots; waiting tasks stay out of the feed until their resume date.
@@ -1724,7 +1795,10 @@ export default function App() {
             {/* Settings Cog Menu */}
             <div className="relative" ref={settingsRef}>
               <button 
-                onClick={() => setIsSettingsOpen(!isSettingsOpen)}
+                onClick={() => {
+                  if (!isSettingsOpen) refreshStorageStatus();
+                  setIsSettingsOpen(!isSettingsOpen);
+                }}
                 title="Settings"
                 className="p-2.5 rounded-xl bg-neutral-950 hover:bg-neutral-900 border border-neutral-800 hover:border-neutral-700 text-neutral-400 hover:text-white transition"
               >
@@ -1736,6 +1810,41 @@ export default function App() {
                   <div className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/80 mb-1">
                     Options & Data
                   </div>
+
+                  {/* Storage on this device */}
+                  {storageStatus?.supported && (
+                    <div className="px-3 py-2.5 rounded-xl flex items-start gap-2.5 text-neutral-200">
+                      <HardDrive size={16} className="mt-0.5 shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-medium">Storage on this device</div>
+                        <div className="text-xs text-neutral-400">
+                          {formatStorage(storageStatus.usage)} used
+                          {storageStatus.persisted
+                            ? <span className="text-emerald-400"> · Protected</span>
+                            : <span className="text-amber-300"> · Not protected</span>}
+                        </div>
+                        {!storageStatus.persisted && (
+                          <p className="text-[11px] text-neutral-500 mt-1 leading-snug">
+                            The browser may clear unsynced data when space is low or after a long break.
+                            Installing the app to your home screen also protects it.
+                          </p>
+                        )}
+                      </div>
+                      {!storageStatus.persisted && (
+                        <button
+                          onClick={async () => {
+                            const granted = await requestPersistentStorage();
+                            await refreshStorageStatus();
+                            if (granted) toast.success('Storage protected: the browser will keep your data.');
+                            else toast.info("The browser didn't allow it right now. Installing the app or using it more often usually changes that.");
+                          }}
+                          className="shrink-0 px-2.5 py-1.5 rounded-lg bg-white text-black text-xs font-semibold hover:bg-neutral-200 transition"
+                        >
+                          Protect
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {user && (
                     <button
@@ -2128,13 +2237,19 @@ export default function App() {
               </div>
 
               {/* Feed Cards List (Clean, No Headings) */}
-              <div className="flex flex-col gap-4">
+              <div className="flex flex-col gap-4 overflow-x-clip">
                 {feedTasks.map((task) => {
                   const pinned = isPinned(task);
                   const completing = completingIds.has(task.id);
+                  const tomorrow = snoozeOptions().find(o => o.key === 'tomorrow');
                   return (
-                  <article
+                  <SwipeableCard
                     key={task.id}
+                    onSwipeRight={() => handleToggleComplete(task.id)}
+                    onSwipeLeft={() => handleSnooze(task.id, tomorrow.until)}
+                    leftLabel="Tomorrow"
+                  >
+                  <article
                     className={`bg-neutral-950 border rounded-2xl p-4 sm:p-5 transition flex gap-3 sm:gap-3.5 items-start group shadow-sm ${
                       pinned ? 'border-neutral-600' : 'border-neutral-800 hover:border-neutral-700'
                     } ${completing ? 'card-completing' : ''}`}
@@ -2187,6 +2302,19 @@ export default function App() {
                         </div>
 
                         <div className="flex items-center gap-1 sm:gap-1.5">
+                          <button
+                            onClick={(e) => {
+                              const anchorEl = e.currentTarget;
+                              setSnoozeMenu(prev => (prev?.taskId === task.id ? null : { taskId: task.id, anchorEl }));
+                            }}
+                            title="Snooze"
+                            aria-label="Snooze"
+                            aria-haspopup="menu"
+                            aria-expanded={snoozeMenu?.taskId === task.id}
+                            className={`p-2.5 sm:p-1.5 rounded-lg hover:bg-neutral-900 transition ${snoozeMenu?.taskId === task.id ? 'text-white bg-neutral-900' : 'text-neutral-400 hover:text-white'}`}
+                          >
+                            <Clock size={16} />
+                          </button>
                           <button
                             onClick={() => {
                               setSelectedTaskId(task.id);
@@ -2362,6 +2490,7 @@ export default function App() {
 
                     </div>
                   </article>
+                  </SwipeableCard>
                   );
                 })}
 
@@ -4258,6 +4387,15 @@ export default function App() {
           ))}
         </div>
       </nav>
+
+      {/* ── Snooze picker ── */}
+      {snoozeMenu && tasks.some(t => t.id === snoozeMenu.taskId) && (
+        <SnoozeMenu
+          anchorEl={snoozeMenu.anchorEl}
+          onSnooze={(until) => handleSnooze(snoozeMenu.taskId, until)}
+          onClose={() => setSnoozeMenu(null)}
+        />
+      )}
 
       {/* ── Drop-anywhere overlay ── */}
       {isDraggingFiles && (

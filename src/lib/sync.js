@@ -79,7 +79,7 @@ function stripLocalOnly(obj) {
  * Strips heavy data URLs from task document/image references before syncing to Supabase.
  * Keeps light metadata + driveFileId so Supabase stays well within free tier limits.
  */
-function sanitizeTaskForCloud(task) {
+export function sanitizeTaskForCloud(task) {
   const clean = stripLocalOnly(task);
   const stripAsset = (asset) => {
     if (!asset) return asset;
@@ -111,7 +111,7 @@ function sanitizeTaskForCloud(task) {
  * version, keep the cloud's structure (so added/removed attachments on another
  * device are respected) but re-attach any blob we still hold locally, by id.
  */
-function reattachLocalBlobs(incoming, local) {
+export function reattachLocalBlobs(incoming, local) {
   if (!local) return incoming;
   const merged = { ...incoming };
 
@@ -141,7 +141,7 @@ function reattachLocalBlobs(incoming, local) {
   return merged;
 }
 
-function taskFromRow(row, local) {
+export function taskFromRow(row, local) {
   const cloudTs = rowTimestamp(row);
   const fromCloud = {
     id: row.id,
