@@ -8,7 +8,7 @@ import { CheckCircle2, Clock } from 'lucide-react';
  * Vertical scrolling is untouched (touch-action: pan-y), mouse/pen input is
  * ignored, and a tap after a swipe doesn't trigger buttons inside the card.
  */
-export function SwipeableCard({ children, onSwipeRight, onSwipeLeft, rightLabel = 'Done', leftLabel = 'Snooze', className = '' }) {
+export function SwipeableCard({ children, onSwipeRight, onSwipeLeft, rightLabel = 'Done', leftLabel = 'Snooze', className = '', ...rest }) {
   const ref = useRef(null);
   const gesture = useRef(null);
   const suppressClick = useRef(false);
@@ -75,7 +75,7 @@ export function SwipeableCard({ children, onSwipeRight, onSwipeLeft, rightLabel 
   const showRight = dx > 0;
 
   return (
-    <div className={`relative rounded-2xl ${className}`}>
+    <div className={`relative rounded-2xl ${className}`} {...rest}>
       {/* Action revealed underneath */}
       {dx !== 0 && (
         <div

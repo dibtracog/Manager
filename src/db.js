@@ -27,6 +27,29 @@ const TASK_URL_FIELDS = [
 ];
 
 // ──────────────────────────────────────────────────────────────────────────
+// Cross-tab notifications
+//
+// The app can be open more than once on a device (installed app + a browser
+// tab, or two tabs). Each copy keeps tasks in memory, so without this a stale
+// copy could overwrite an edit made in the other. Every write is announced on
+// a BroadcastChannel; other copies reload just that record.
+// (BroadcastChannel never delivers a message back to the tab that sent it.)
+// ──────────────────────────────────────────────────────────────────────────
+const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('manager-db') : null;
+
+function announce(store, op, id) {
+  try { channel?.postMessage({ store, op, id }); } catch { /* best effort */ }
+}
+
+/** cb({ store: 'tasks' | 'vault', op: 'put' | 'delete' | 'clear', id }) for writes made in other tabs. */
+export function onOtherTabChange(cb) {
+  if (!channel) return () => {};
+  const handler = (e) => cb(e.data);
+  channel.addEventListener('message', handler);
+  return () => channel.removeEventListener('message', handler);
+}
+
+// ──────────────────────────────────────────────────────────────────────────
 // Connection: opened once and reused (was: a new connection per call)
 // ──────────────────────────────────────────────────────────────────────────
 let dbPromise = null;
@@ -277,6 +300,7 @@ async function saveRecord(storeName, record, externalize) {
     tx.objectStore(storeName).put(stored);
   });
   pending.forEach((_, ref) => storedRefs.add(ref));
+  announce(storeName, 'put', record.id);
 }
 
 async function readAll(storeName) {
@@ -291,6 +315,7 @@ async function readOne(storeName, id) {
 
 async function deleteOne(storeName, id) {
   await withTx([storeName], 'readwrite', tx => tx.objectStore(storeName).delete(id));
+  announce(storeName, 'delete', id);
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -335,9 +360,32 @@ export async function deleteTaskFromDB(id) {
 export async function clearAllTasksInDB() {
   try {
     await withTx([STORE_NAME], 'readwrite', tx => tx.objectStore(STORE_NAME).clear());
+    announce(STORE_NAME, 'clear');
   } catch (err) {
     console.error('Failed to clear tasks', err);
   }
+}
+
+/** Another tab cleared storage: forget which files we believed were stored. */
+export function forgetStoredBlobs() {
+  storedRefs.clear();
+}
+
+/** Removes every task, Vault entry and stored file from this device. */
+export async function clearAllLocalData() {
+  await withTx([STORE_NAME, VAULT_STORE, BLOB_STORE], 'readwrite', tx => {
+    tx.objectStore(STORE_NAME).clear();
+    tx.objectStore(VAULT_STORE).clear();
+    tx.objectStore(BLOB_STORE).clear();
+  });
+  refToUrl.forEach(url => URL.revokeObjectURL(url));
+  refToUrl.clear();
+  urlToRef.clear();
+  refToBlob.clear();
+  storedRefs.clear();
+  aliasToRef.clear();
+  announce(STORE_NAME, 'clear');
+  announce(VAULT_STORE, 'clear');
 }
 
 // ──────────────────────────────────────────────────────────────────────────

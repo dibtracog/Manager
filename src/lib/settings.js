@@ -10,3 +10,14 @@ export function getKeepFilesOffline() {
 export function setKeepFilesOffline(value) {
   try { localStorage.setItem(KEEP_OFFLINE_KEY, value ? '1' : '0'); } catch { /* ignore */ }
 }
+
+const SHRINK_PHOTOS_KEY = 'manager_shrink_photos';
+
+/** "Shrink photos when attaching" (on by default). */
+export function getShrinkPhotos() {
+  try { return localStorage.getItem(SHRINK_PHOTOS_KEY) !== '0'; } catch { return true; }
+}
+
+export function setShrinkPhotos(value) {
+  try { localStorage.setItem(SHRINK_PHOTOS_KEY, value ? '1' : '0'); } catch { /* ignore */ }
+}

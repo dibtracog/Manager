@@ -188,6 +188,34 @@ export async function downloadFromDriveAppData(fileId, providerToken) {
 }
 
 /**
+ * Lists every file in the app's hidden Drive folder: [{ id, name, size, createdTime }].
+ * (Only Manager can see this folder; it doesn't touch the rest of your Drive.)
+ */
+export async function listAppDataFiles(providerToken) {
+  if (!providerToken) throw new DriveAuthError('Google OAuth access token is required.');
+  const files = [];
+  let pageToken = '';
+  do {
+    const params = new URLSearchParams({
+      spaces: 'appDataFolder',
+      fields: 'nextPageToken,files(id,name,size,createdTime)',
+      pageSize: '1000',
+    });
+    if (pageToken) params.set('pageToken', pageToken);
+    const response = await fetch(`${DRIVE_FILES_URL}?${params}`, {
+      headers: { Authorization: `Bearer ${providerToken}` },
+    });
+    if (!response.ok) await throwForResponse(response, 'list');
+    const page = await response.json();
+    for (const f of page.files || []) {
+      files.push({ id: f.id, name: f.name, size: Number(f.size || 0), createdTime: f.createdTime ? Date.parse(f.createdTime) : 0 });
+    }
+    pageToken = page.nextPageToken || '';
+  } while (pageToken);
+  return files;
+}
+
+/**
  * Deletes a file from Google Drive AppData folder.
  * Resolves when the file is gone (404 counts as gone). Throws otherwise
  * (DriveAuthError on an expired token) so callers can retry later.

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { ConfirmDeleteButton } from './ConfirmDeleteButton.jsx';
 import { CloudFilePlaceholder } from './CloudFilePlaceholder.jsx';
+import { AudioPlayer } from './AudioPlayer.jsx';
 
 // Unified Vault Asset Card (Grid View)
 export function VaultAssetCard({ item, onPreview, onDelete, onLinkToTask, onJumpToTask }) {
@@ -51,7 +52,7 @@ export function VaultAssetCard({ item, onPreview, onDelete, onLinkToTask, onJump
                 </span>
               )}
             </div>
-            <audio controls src={item.url} className="w-full h-8 mt-1" />
+            <AudioPlayer src={item.url} name={item.name || 'Voice memo'} duration={item.duration} className="mt-1 !p-2" />
           </div>
         ) : (
           <div className="h-32 flex flex-col items-center justify-center p-4 cursor-pointer bg-neutral-900/30" onClick={onPreview}>

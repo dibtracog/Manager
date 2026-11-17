@@ -55,7 +55,12 @@ import {
   saveVaultAssetToDB,
   deleteVaultAssetFromDB,
   prepareStorage,
-  getBlobForUrl
+  getBlobForUrl,
+  getTaskFromDB,
+  getVaultAssetFromDB,
+  onOtherTabChange,
+  forgetStoredBlobs,
+  clearAllLocalData
 } from './db.js';
 import { calculateRelevanceScore, calculateTopFocusCount } from './formula.js';
 // Cloud sync goes through a light facade that loads Supabase in the background
@@ -73,17 +78,22 @@ import {
   cancelPendingDeletes,
   onSyncEvent,
   getPendingChangeCount,
-  downloadVaultAsset
+  downloadVaultAsset,
+  getDriveUsage,
+  deleteDriveFiles,
+  deleteAllCloudData
 } from './lib/cloud.js';
 import { rememberProviderToken, isDriveTokenUsable, onDriveTokenChange } from './lib/driveToken.js';
-import { getKeepFilesOffline, setKeepFilesOffline } from './lib/settings.js';
+import { getKeepFilesOffline, setKeepFilesOffline, getShrinkPhotos, setShrinkPhotos } from './lib/settings.js';
 import { getStorageStatus, requestPersistentStorage, requestPersistenceQuietly, formatStorage } from './lib/storageStatus.js';
 import { DriveAuthError } from './lib/googleDrive.js';
 import { GoogleIcon } from './components/GoogleIcon.jsx';
 import { readFilesAsAssets } from './lib/media.js';
+import { newId } from './lib/ids.js';
 import { CloudFilePlaceholder } from './components/CloudFilePlaceholder.jsx';
 import { SnoozeMenu, formatSnoozeUntil } from './components/SnoozeMenu.jsx';
 import { SwipeableCard } from './components/SwipeableCard.jsx';
+import { AudioPlayer } from './components/AudioPlayer.jsx';
 import { ConfirmDeleteButton } from './components/ConfirmDeleteButton.jsx';
 
 // Loaded on demand (code-split) so the first open only downloads what the feed needs
@@ -102,6 +112,7 @@ import { startHorizontalResize } from './lib/drag.js';
 import { toast, dismissToast } from './lib/toast.js';
 import { Toaster } from './components/Toaster.jsx';
 import { useAudioRecorder } from './hooks/useAudioRecorder.js';
+import { useFocusTrap } from './hooks/useFocusTrap.js';
 import {
   getTaskPhases,
   withPhases,
@@ -173,8 +184,6 @@ export default function App() {
   const [directoryFilter, setDirectoryFilter] = useState('active'); // 'all' | 'active' | 'completed'
 
   // Playing audio in feed
-  const [playingAudioId, setPlayingAudioId] = useState(null);
-  const audioPlayerRef = useRef(null);
 
   // Lightbox modal for image preview
   const [lightboxImageUrl, setLightboxImageUrl] = useState(null);
@@ -214,7 +223,7 @@ export default function App() {
     stop: stopVaultAudioRecord,
   } = useAudioRecorder({
     onRecorded: (url, duration) => registerAssetToVault({
-      id: 'vault-audio-' + Date.now(),
+      id: newId('vault-audio'),
       name: `Vault Memo ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
       url,
       duration,
@@ -236,6 +245,13 @@ export default function App() {
   const [isAuthMenuOpen, setIsAuthMenuOpen] = useState(false);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const userRef = useRef(null);
+
+  // Settings: photo shrinking, Drive usage, destructive actions
+  const [shrinkPhotos, setShrinkPhotosState] = useState(() => getShrinkPhotos());
+  const [driveUsage, setDriveUsage] = useState(null); // null | 'loading' | { totalBytes, fileCount, orphans, orphanBytes }
+  const [isDeleteEverythingOpen, setIsDeleteEverythingOpen] = useState(false);
+  const [deleteEverythingText, setDeleteEverythingText] = useState('');
+  const [isDeletingEverything, setIsDeletingEverything] = useState(false);
 
   // Storage on this device (shown in Settings)
   const [storageStatus, setStorageStatus] = useState(null);
@@ -302,7 +318,7 @@ export default function App() {
   useEffect(() => {
     const goOnline = () => {
       setIsOnline(true);
-      if (userRef.current) runFullSync(userRef.current);
+      if (userRef.current && isMainTabRef.current) runFullSync(userRef.current);
     };
     const goOffline = () => {
       setIsOnline(false);
@@ -348,6 +364,59 @@ export default function App() {
     });
   }, []);
 
+  // ── One "main" tab per device ──
+  // When the app is open more than once (installed app + browser tab), only
+  // one copy runs automatic work: full syncs, bringing repeating tasks back,
+  // repairs. Others still save and sync their own edits. Uses the Web Locks
+  // API; the lock passes to another copy when the main one closes.
+  const hasLocks = typeof navigator !== 'undefined' && !!navigator.locks?.request;
+  const [isMainTab, setIsMainTab] = useState(!hasLocks);
+  const isMainTabRef = useRef(!hasLocks);
+  useEffect(() => {
+    if (!hasLocks) return;
+    let release;
+    const controller = new AbortController(); // cancels a still-waiting request on cleanup
+    navigator.locks.request('manager-main-tab', { signal: controller.signal }, () => {
+      isMainTabRef.current = true;
+      setIsMainTab(true);
+      if (userRef.current) runFullSync(userRef.current);
+      return new Promise(resolve => { release = resolve; }); // held while this copy is open
+    }).catch(() => { /* aborted on cleanup */ });
+    return () => {
+      controller.abort();
+      release?.();
+    };
+  }, []);
+
+  // Apply writes made by other copies of the app on this device
+  useEffect(() => onOtherTabChange(async ({ store, op, id }) => {
+    if (store === 'tasks') {
+      if (op === 'clear') {
+        forgetStoredBlobs();
+        applyLoadedTasks(await getAllTasksFromDB());
+        return;
+      }
+      if (pendingSavesRef.current.has(id)) return; // keep what's being typed here
+      const fresh = op === 'put' ? await getTaskFromDB(id) : null;
+      const current = tasksRef.current;
+      const next = fresh
+        ? (current.some(t => t.id === id) ? current.map(t => (t.id === id ? fresh : t)) : [fresh, ...current])
+        : current.filter(t => t.id !== id);
+      tasksRef.current = next;
+      setTasks(next);
+    } else if (store === 'vault') {
+      if (op === 'clear') {
+        forgetStoredBlobs();
+        setVaultAssets(await getAllVaultAssetsFromDB());
+        return;
+      }
+      const fresh = op === 'put' ? await getVaultAssetFromDB(id) : null;
+      setVaultAssets(prev => (fresh
+        ? (prev.some(v => v.id === id) ? prev.map(v => (v.id === id ? fresh : v)) : [...prev, fresh])
+        : prev.filter(v => v.id !== id)));
+    }
+  }), []);
+
   // Initialize Auth listener and Supabase sync.
   // supabase-js v2 emits INITIAL_SESSION on subscribe, which covers app start.
   useEffect(() => {
@@ -359,7 +428,8 @@ export default function App() {
         setUser(activeUser);
         userRef.current = activeUser;
         // Token refreshes don't need a full re-sync; realtime keeps us current.
-        if (event !== 'TOKEN_REFRESHED' || isNewUser) {
+        // Only the main tab syncs automatically (it also syncs once it becomes main).
+        if ((event !== 'TOKEN_REFRESHED' || isNewUser) && isMainTabRef.current) {
           runFullSync(activeUser);
         }
       } else if (event === 'SIGNED_OUT') {
@@ -400,6 +470,92 @@ export default function App() {
     } catch (err) {
       console.error('Drive reconnect error:', err);
       toast.error(err.message);
+    }
+  };
+
+  // ── Settings actions ──
+  const driveErrorToast = (err, what) => {
+    if (err instanceof DriveAuthError || err?.name === 'DriveAuthError') {
+      toast.error(`Google Drive access expired. Reconnect Drive to ${what}.`, {
+        action: { label: 'Reconnect', onClick: reconnectGoogleDrive },
+      });
+    } else {
+      toast.error(`Couldn't ${what}: ${err?.message || 'unknown error'}`);
+    }
+  };
+
+  const handleCheckDriveUsage = async () => {
+    setDriveUsage('loading');
+    try {
+      setDriveUsage(await getDriveUsage(userRef.current));
+    } catch (err) {
+      setDriveUsage(null);
+      driveErrorToast(err, 'check Drive usage');
+    }
+  };
+
+  const handleCleanDriveOrphans = async () => {
+    if (!driveUsage?.orphans?.length) return;
+    const { orphans, orphanBytes } = driveUsage;
+    setDriveUsage('loading');
+    try {
+      const removed = await deleteDriveFiles(orphans.map(f => f.id));
+      toast.success(`Removed ${removed} unused file${removed === 1 ? '' : 's'} from Google Drive (${formatStorage(orphanBytes)}).`);
+      setDriveUsage(await getDriveUsage(userRef.current));
+    } catch (err) {
+      setDriveUsage(null);
+      driveErrorToast(err, 'clean up Drive');
+    }
+  };
+
+  const resetLocalState = () => {
+    pendingSavesRef.current.forEach(timer => clearTimeout(timer));
+    pendingSavesRef.current.clear();
+    tasksRef.current = [];
+    setTasks([]);
+    setVaultAssets([]);
+    setSelectedTaskId(null);
+  };
+
+  // Clears this device only. Signed in: unsynced changes go up first, then
+  // everything downloads again from the account.
+  const handleClearThisDevice = async () => {
+    setIsSettingsOpen(false);
+    const activeUser = userRef.current;
+    if (activeUser) {
+      if (navigator.onLine === false) {
+        toast.error("You're offline. Connect first so unsynced changes aren't lost, then try again.");
+        return;
+      }
+      await runFullSync(activeUser);
+      if ((await getPendingChangeCount()) > 0) {
+        toast.error("Some changes haven't synced yet, so this device wasn't cleared. Try again in a moment.");
+        return;
+      }
+    }
+    await clearAllLocalData();
+    resetLocalState();
+    if (activeUser) {
+      toast.success('This device was cleared. Downloading your tasks from your account…');
+      runFullSync(activeUser);
+    } else {
+      toast.success('All tasks and files were removed from this device.');
+    }
+  };
+
+  const handleDeleteEverything = async () => {
+    if (deleteEverythingText.trim().toUpperCase() !== 'DELETE') return;
+    setIsDeletingEverything(true);
+    try {
+      await deleteAllCloudData(userRef.current);
+      await clearAllLocalData();
+      resetLocalState();
+      setIsDeleteEverythingOpen(false);
+      toast.success('Everything was deleted: your account data, your Drive files and this device.');
+    } catch (err) {
+      driveErrorToast(err, 'delete everything');
+    } finally {
+      setIsDeletingEverything(false);
     }
   };
 
@@ -871,7 +1027,7 @@ export default function App() {
       const newAudios = [
         ...curAudios,
         {
-          id: asset.id || ('audio-vault-' + Date.now()),
+          id: asset.id || newId('audio-vault'),
           name: asset.name || `Voice Memo`,
           url: asset.url,
           duration: asset.duration || 1,
@@ -883,17 +1039,17 @@ export default function App() {
       updated.audioDuration = newAudios[0]?.duration || 0;
     } else if (cat === 'image') {
       const curImages = targetTask.images || [];
-      updated.images = [...curImages, { id: asset.id || ('img-' + Date.now()), name: asset.name, url: asset.url, size: asset.size }];
+      updated.images = [...curImages, { id: asset.id || newId('img'), name: asset.name, url: asset.url, size: asset.size }];
     } else if (cat === 'video') {
       if (!targetTask.videoLink) {
         updated.videoLink = asset.url;
       }
       const curVideos = targetTask.videos || [];
-      updated.videos = [...curVideos, { id: asset.id || ('vid-' + Date.now()), name: asset.name, url: asset.url }];
+      updated.videos = [...curVideos, { id: asset.id || newId('vid'), name: asset.name, url: asset.url }];
     } else {
       // Document
       const curDocs = targetTask.documents || [];
-      updated.documents = [...curDocs, { id: asset.id || ('doc-' + Date.now()), name: asset.name, url: asset.url, size: asset.size, type: asset.type }];
+      updated.documents = [...curDocs, { id: asset.id || newId('doc'), name: asset.name, url: asset.url, size: asset.size, type: asset.type }];
     }
 
     commitTask(targetTaskId, () => updated);
@@ -1012,7 +1168,7 @@ export default function App() {
           if (file) {
             // Kept binary (object URL), like picked files
             setImagesDraft(prev => [...prev, {
-              id: Date.now().toString() + Math.random().toString(),
+              id: newId(),
               name: `Screenshot_${new Date().toLocaleTimeString().replace(/:/g, '-')}.png`,
               type: file.type || 'image/png',
               url: URL.createObjectURL(file)
@@ -1139,7 +1295,7 @@ export default function App() {
   const handleAddDraftSubtask = () => {
     if (!newSubtaskInput.trim()) return;
     setSubtasksDraft(prev => [...prev, {
-      id: Date.now().toString() + Math.random().toString(),
+      id: newId(),
       title: newSubtaskInput.trim(),
       done: false
     }]);
@@ -1163,7 +1319,7 @@ export default function App() {
         // One memo object for both the task and the Vault, so they share an id
         // (they used to get two different ids, which broke linking and backup).
         const newMemo = audioDraft ? {
-          id: 'audio-' + Date.now(),
+          id: newId('audio'),
           name: `Voice Memo ${existingAudios.length + 1}`,
           url: audioDraft.url,
           duration: audioDraft.duration,
@@ -1205,7 +1361,7 @@ export default function App() {
 
     // New task creation
     const newAudios = audioDraft ? [{
-      id: 'audio-' + Date.now(),
+      id: newId('audio'),
       name: 'Voice Memo 1',
       url: audioDraft.url,
       duration: audioDraft.duration,
@@ -1213,7 +1369,7 @@ export default function App() {
     }] : [];
 
     const newTask = {
-      id: Date.now().toString(),
+      id: newId('task'),
       title: inputText.trim() || 'Quick Capture',
       description: descriptionText.trim(),
       createdAt: Date.now(),
@@ -1437,25 +1593,6 @@ export default function App() {
     });
   };
 
-  // Audio Playback
-  const togglePlayAudio = (taskId, audioUrl) => {
-    if (playingAudioId === taskId) {
-      if (audioPlayerRef.current) {
-        audioPlayerRef.current.pause();
-      }
-      setPlayingAudioId(null);
-    } else {
-      if (audioPlayerRef.current) {
-        audioPlayerRef.current.pause();
-      }
-      const audio = new Audio(audioUrl);
-      audioPlayerRef.current = audio;
-      audio.play();
-      setPlayingAudioId(taskId);
-      audio.onended = () => setPlayingAudioId(null);
-    }
-  };
-
   // Helper for YouTube embed
   const getYouTubeId = (url) => {
     if (!url) return null;
@@ -1485,6 +1622,7 @@ export default function App() {
   // Repeating tasks come back once their next round is due (checked on load,
   // every 5 minutes and whenever the tab becomes visible, via scoringNow)
   useEffect(() => {
+    if (!isMainTab) return; // other copies get the result via cross-tab updates
     const now = Date.now();
     if (tasks.some(t => isRepeatDue(t, now))) {
       const reopened = commitTasks(t => (isRepeatDue(t, now) ? reopenRepeatingTask(t, now) : t));
@@ -1495,15 +1633,15 @@ export default function App() {
     if (tasks.some(t => resumeIfDue(t, now) !== t)) {
       commitTasks(t => resumeIfDue(t, now));
     }
-  }, [tasks, scoringNow]);
+  }, [tasks, scoringNow, isMainTab]);
 
   // Repair attachments whose id doesn't match their Vault entry (older
   // appended voice memos), so they show as linked and load on other devices.
   useEffect(() => {
-    if (!tasks.length || !vaultAssets.length) return;
+    if (!isMainTab || !tasks.length || !vaultAssets.length) return;
     const fixes = relinkAttachmentIds(tasks, vaultAssets);
     if (fixes.size) commitTasks(t => fixes.get(t.id) || t);
-  }, [tasks, vaultAssets]);
+  }, [tasks, vaultAssets, isMainTab]);
 
   // Pinned tasks are always shown first (oldest pin on top) and don't use up
   // ranked slots; waiting tasks stay out of the feed until their resume date.
@@ -1557,6 +1695,103 @@ export default function App() {
       })
       .sort((a, b) => (b.lastInteractedAt || 0) - (a.lastInteractedAt || 0));
   }, [tasks, directoryFilter, directorySearch]);
+
+  // ── Keyboard: Escape closes the topmost popup; feed shortcuts on desktop ──
+  const vaultPickerRef = useRef(null);
+  const linkDialogRef = useRef(null);
+  const configDialogRef = useRef(null);
+  const mergeDialogRef = useRef(null);
+  const deleteDialogRef = useRef(null);
+  const shortcutsRef = useRef(null);
+  useFocusTrap(vaultPickerRef, isVaultPickerOpen);
+  useFocusTrap(linkDialogRef, !!linkingAsset);
+  useFocusTrap(configDialogRef, isConfigModalOpen);
+  useFocusTrap(mergeDialogRef, !!mergeSourceId);
+  useFocusTrap(deleteDialogRef, isDeleteEverythingOpen);
+
+  const [feedFocus, setFeedFocus] = useState(-1);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  useFocusTrap(shortcutsRef, showShortcuts);
+  useEffect(() => {
+    if (feedFocus >= feedTasks.length) setFeedFocus(feedTasks.length - 1);
+  }, [feedTasks.length, feedFocus]);
+
+  const keyHandlerRef = useRef(null);
+  keyHandlerRef.current = (e) => {
+    if (e.key === 'Escape') {
+      // Close the topmost thing that's open (the snooze menu handles itself)
+      if (snoozeMenu) return;
+      if (showShortcuts) return setShowShortcuts(false);
+      if (isDeleteEverythingOpen) return !isDeletingEverything && setIsDeleteEverythingOpen(false);
+      if (mergeSourceId) return setMergeSourceId(null);
+      if (linkingAsset) return setLinkingAsset(null);
+      if (isVaultPickerOpen) return setIsVaultPickerOpen(false);
+      if (isConfigModalOpen) return setIsConfigModalOpen(false);
+      if (lightboxImageUrl) return setLightboxImageUrl(null);
+      if (studioItem || viewerDoc) {
+        setStudioItem(null);
+        setViewerDoc(null);
+        return;
+      }
+      if (isSettingsOpen) return setIsSettingsOpen(false);
+      if (isAuthMenuOpen) return setIsAuthMenuOpen(false);
+      if (showAppendPicker) return setShowAppendPicker(false);
+      if (feedFocus !== -1) setFeedFocus(-1);
+      return;
+    }
+
+    // Feed shortcuts: not while typing, with modifiers, or with a popup open
+    if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+    const el = e.target;
+    const typing = el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+    const popupOpen = snoozeMenu || mergeSourceId || linkingAsset || isVaultPickerOpen || isConfigModalOpen ||
+      lightboxImageUrl || studioItem || viewerDoc || isDeleteEverythingOpen;
+    if (typing || popupOpen || activeTab !== 'feed') return;
+
+    if (e.key === '?') {
+      e.preventDefault();
+      setShowShortcuts(s => !s);
+      return;
+    }
+    if (e.key === 'n') {
+      e.preventDefault();
+      focusCapture();
+      return;
+    }
+    const count = feedTasks.length;
+    if (!count) return;
+    const move = (delta) => {
+      e.preventDefault();
+      const next = feedFocus === -1 ? (delta > 0 ? 0 : count - 1) : Math.min(count - 1, Math.max(0, feedFocus + delta));
+      setFeedFocus(next);
+      document.querySelector(`[data-feed-id="${CSS.escape(feedTasks[next].id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    };
+    if (e.key === 'j') return move(1);
+    if (e.key === 'k') return move(-1);
+
+    const task = feedTasks[feedFocus];
+    if (!task) return;
+    const actions = {
+      x: () => handleToggleComplete(task.id, { animate: true }),
+      p: () => handleTogglePin(task.id),
+      d: () => handleDownvote(task.id),
+      e: () => { setSelectedTaskId(task.id); setActiveTab('workstation'); },
+      Enter: () => { setSelectedTaskId(task.id); setActiveTab('workstation'); },
+      s: () => {
+        const anchorEl = document.querySelector(`[data-feed-id="${CSS.escape(task.id)}"] button[aria-label="Snooze"]`);
+        if (anchorEl) setSnoozeMenu({ taskId: task.id, anchorEl });
+      },
+    };
+    if (actions[e.key]) {
+      e.preventDefault();
+      actions[e.key]();
+    }
+  };
+  useEffect(() => {
+    const onKey = (e) => keyHandlerRef.current?.(e);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   return (
     <div className="min-h-screen bg-black text-white flex flex-col font-sans selection:bg-white selection:text-black">
@@ -1806,7 +2041,7 @@ export default function App() {
               </button>
 
               {isSettingsOpen && (
-                <div className="absolute right-0 mt-2 w-72 bg-neutral-950 border border-neutral-800 rounded-2xl shadow-2xl p-2 z-50 text-sm">
+                <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-2rem)] max-h-[calc(100vh-6rem)] overflow-y-auto bg-neutral-950 border border-neutral-800 rounded-2xl shadow-2xl p-2 z-50 text-sm">
                   <div className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/80 mb-1">
                     Options & Data
                   </div>
@@ -1908,15 +2143,69 @@ export default function App() {
                     />
                   </label>
 
-                  <ConfirmDeleteButton
-                    onConfirm={async () => {
-                      await clearAllTasksInDB();
-                      setTasks([]);
-                      setIsSettingsOpen(false);
+                  {/* Photos */}
+                  <button
+                    role="switch"
+                    aria-checked={shrinkPhotos}
+                    onClick={() => {
+                      setShrinkPhotos(!shrinkPhotos);
+                      setShrinkPhotosState(!shrinkPhotos);
                     }}
-                    title="Clear All Data"
-                    confirmTitle="Click tick to confirm clear all data"
-                    confirmText="Confirm Clear All?"
+                    className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-neutral-900 text-left text-neutral-200 hover:text-white transition"
+                  >
+                    <ImageIcon size={16} />
+                    <div className="flex-1">
+                      <div className="font-medium">Shrink photos when attaching</div>
+                      <div className="text-xs text-neutral-400">
+                        {shrinkPhotos ? 'Camera photos resized to 2560 px (~10× smaller)' : 'Off: photos are kept at full size'}
+                      </div>
+                    </div>
+                    <span className={`w-8 h-5 rounded-full p-0.5 transition shrink-0 ${shrinkPhotos ? 'bg-white' : 'bg-neutral-700'}`}>
+                      <span className={`block w-4 h-4 rounded-full transition ${shrinkPhotos ? 'translate-x-3 bg-black' : 'bg-neutral-300'}`} />
+                    </span>
+                  </button>
+
+                  {/* Google Drive usage + clean-up */}
+                  {user && (
+                    <div className="px-3 py-2.5 rounded-xl flex items-start gap-2.5 text-neutral-200">
+                      <GoogleIcon size={16} className="mt-0.5 shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-medium">Google Drive</div>
+                        {driveUsage === 'loading' ? (
+                          <div className="text-xs text-neutral-400">Checking…</div>
+                        ) : driveUsage ? (
+                          <>
+                            <div className="text-xs text-neutral-400">
+                              {formatStorage(driveUsage.totalBytes)} in {driveUsage.fileCount} file{driveUsage.fileCount === 1 ? '' : 's'}
+                            </div>
+                            {driveUsage.orphans.length > 0 ? (
+                              <button
+                                onClick={handleCleanDriveOrphans}
+                                className="mt-1.5 px-2.5 py-1 rounded-lg border border-neutral-700 hover:border-neutral-500 text-xs text-neutral-200 hover:text-white transition"
+                              >
+                                Remove {driveUsage.orphans.length} unused file{driveUsage.orphans.length === 1 ? '' : 's'} ({formatStorage(driveUsage.orphanBytes)})
+                              </button>
+                            ) : (
+                              <div className="text-[11px] text-emerald-400 mt-0.5">No unused files</div>
+                            )}
+                          </>
+                        ) : (
+                          <button onClick={handleCheckDriveUsage} className="text-xs text-neutral-400 hover:text-white underline underline-offset-2">
+                            Check space used
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="border-t border-neutral-800/80 my-1" />
+
+                  {/* Clear this device only */}
+                  <ConfirmDeleteButton
+                    onConfirm={handleClearThisDevice}
+                    title="Clear this device"
+                    confirmTitle="Click tick to confirm"
+                    confirmText="Clear this device?"
                     className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-red-950/40 text-left text-red-400 hover:text-red-300 transition"
                     confirmClassName="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-red-600 text-left text-white transition animate-pulse shadow-md shadow-red-950"
                     iconSize={16}
@@ -1924,11 +2213,31 @@ export default function App() {
                     <div className="flex items-center gap-2.5">
                       <Trash2 size={16} />
                       <div>
-                        <div className="font-medium">Clear All Data</div>
-                        <div className="text-xs text-neutral-500">Reset workspace</div>
+                        <div className="font-medium">Clear this device</div>
+                        <div className="text-xs text-neutral-500">
+                          {user ? 'Removes local copies; they download again from your account' : 'Deletes all tasks and files stored here'}
+                        </div>
                       </div>
                     </div>
                   </ConfirmDeleteButton>
+
+                  {/* Delete everywhere (signed in) */}
+                  {user && (
+                    <button
+                      onClick={() => {
+                        setIsSettingsOpen(false);
+                        setDeleteEverythingText('');
+                        setIsDeleteEverythingOpen(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-red-950/40 text-left text-red-400 hover:text-red-300 transition"
+                    >
+                      <Trash2 size={16} />
+                      <div>
+                        <div className="font-medium">Delete everything everywhere</div>
+                        <div className="text-xs text-neutral-500">Account data, Drive files and every device</div>
+                      </div>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -2238,13 +2547,15 @@ export default function App() {
 
               {/* Feed Cards List (Clean, No Headings) */}
               <div className="flex flex-col gap-4 overflow-x-clip">
-                {feedTasks.map((task) => {
+                {feedTasks.map((task, feedIndex) => {
                   const pinned = isPinned(task);
                   const completing = completingIds.has(task.id);
                   const tomorrow = snoozeOptions().find(o => o.key === 'tomorrow');
                   return (
                   <SwipeableCard
                     key={task.id}
+                    data-feed-id={task.id}
+                    className={feedFocus === feedIndex ? 'ring-2 ring-white/70 ring-offset-2 ring-offset-black' : ''}
                     onSwipeRight={() => handleToggleComplete(task.id)}
                     onSwipeLeft={() => handleSnooze(task.id, tomorrow.until)}
                     leftLabel="Tomorrow"
@@ -2381,32 +2692,15 @@ export default function App() {
                           : [{ id: 'audio-legacy-' + task.id, name: 'Voice Note', url: task.audioUrl, duration: task.audioDuration || 1 }];
                         return (
                           <div className="mt-3 space-y-2">
-                            {feedAudios.map((aItem, aIdx) => {
-                              const audioKey = aItem.id || `${task.id}-aud-${aIdx}`;
-                              const isPlaying = playingAudioId === audioKey;
-                              return (
-                                <div key={audioKey} className="p-3 bg-black border border-neutral-800 rounded-xl flex items-center justify-between gap-3">
-                                  <div className="flex items-center gap-2.5 min-w-0">
-                                    <button 
-                                      onClick={async () => {
-                                        const url = playingAudioId === audioKey ? assetUrl(aItem) : await ensureAssetUrl(aItem);
-                                        if (url || playingAudioId === audioKey) togglePlayAudio(audioKey, url);
-                                      }}
-                                      className="p-2 rounded-lg bg-white text-black hover:bg-neutral-200 transition shrink-0"
-                                    >
-                                      {isPlaying ? <Pause size={14} /> : <Play size={14} />}
-                                    </button>
-                                    <div className="text-xs truncate">
-                                      <span className="font-semibold text-white truncate">{aItem.name || 'Voice Note'}</span>
-                                      {aItem.duration > 0 && <span className="text-neutral-500 ml-2 font-mono">({aItem.duration}s)</span>}
-                                    </div>
-                                  </div>
-                                  <span className="text-[11px] text-neutral-500 font-mono shrink-0">
-                                    {isPlaying ? 'Playing...' : 'Audio ready'}
-                                  </span>
-                                </div>
-                              );
-                            })}
+                            {feedAudios.map((aItem, aIdx) => (
+                              <AudioPlayer
+                                key={aItem.id || `${task.id}-aud-${aIdx}`}
+                                src={assetUrl(aItem)}
+                                resolveSrc={() => ensureAssetUrl(aItem)}
+                                name={aItem.name || 'Voice Note'}
+                                duration={aItem.duration}
+                              />
+                            ))}
                           </div>
                         );
                       })()}
@@ -2508,6 +2802,16 @@ export default function App() {
                       {waitingTasks.length} waiting
                       {nextResumeAt ? ` · next back ${new Date(nextResumeAt).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}` : ''}
                     </span>
+                  </button>
+                )}
+
+                {/* Keyboard hint (desktop / devices with a precise pointer) */}
+                {feedTasks.length > 0 && (
+                  <button
+                    onClick={() => setShowShortcuts(true)}
+                    className="hidden [@media(pointer:fine)]:inline-flex self-center text-[11px] text-neutral-600 hover:text-neutral-300 transition"
+                  >
+                    Keyboard: J/K move · X done · S snooze · P pin · ? all shortcuts
                   </button>
                 )}
 
@@ -3117,7 +3421,7 @@ export default function App() {
                                   if (e.key === 'Enter' && newPhaseName.trim()) {
                                     const updatedPhases = [
                                       ...taskPhases,
-                                      { id: 'phase-' + Date.now(), name: newPhaseName.trim(), subtasks: [] }
+                                      { id: newId('phase'), name: newPhaseName.trim(), subtasks: [] }
                                     ];
                                     updatePhases(updatedPhases);
                                     setNewPhaseName('');
@@ -3136,7 +3440,7 @@ export default function App() {
                                   if (newPhaseName.trim()) {
                                     const updatedPhases = [
                                       ...taskPhases,
-                                      { id: 'phase-' + Date.now(), name: newPhaseName.trim(), subtasks: [] }
+                                      { id: newId('phase'), name: newPhaseName.trim(), subtasks: [] }
                                     ];
                                     updatePhases(updatedPhases);
                                     setNewPhaseName('');
@@ -3222,7 +3526,7 @@ export default function App() {
                                           if (e.key === 'Enter' && e.target.value.trim()) {
                                             const title = e.target.value.trim();
                                             updatePhaseSteps(pIdx, steps => [...steps, {
-                                              id: Date.now().toString() + Math.random().toString(),
+                                              id: newId(),
                                               title,
                                               done: false
                                             }]);
@@ -3308,7 +3612,7 @@ export default function App() {
                                           if (fileList && fileList.length > 0) {
                                             const parsed = await readFilesAsAssets(fileList);
                                             const newItems = parsed.map((f, idx) => ({
-                                              id: 'audio-up-' + Date.now() + '-' + idx,
+                                              id: newId('audio-up'),
                                               name: f.name,
                                               url: f.url,
                                               duration: 0,
@@ -3359,7 +3663,7 @@ export default function App() {
                                         setTimeout(async () => {
                                           if (audioDraft) {
                                             const newAudioItem = {
-                                              id: 'audio-rec-' + Date.now(),
+                                              id: newId('audio-rec'),
                                               name: `Voice Memo ${taskAudios.length + 1}`,
                                               url: audioDraft.url,
                                               duration: audioDraft.duration,
@@ -3444,11 +3748,13 @@ export default function App() {
                                             />
                                           </div>
                                         </div>
-                                        {assetUrl(audio) ? (
-                                          <audio controls preload="metadata" src={assetUrl(audio)} className="w-full h-8" />
-                                        ) : (
-                                          <CloudFilePlaceholder name={audio.name} onOpen={() => ensureAssetUrl(audio)} className="w-full h-10 flex-row" />
-                                        )}
+                                        <AudioPlayer
+                                          src={assetUrl(audio)}
+                                          resolveSrc={() => ensureAssetUrl(audio)}
+                                          name={audio.name || 'Voice memo'}
+                                          duration={audio.duration}
+                                          className="!p-2"
+                                        />
                                       </div>
                                     ))}
                                   </div>
@@ -4067,7 +4373,11 @@ export default function App() {
           className="fixed inset-0 bg-black/85 backdrop-blur-sm z-50 flex items-center justify-center p-4"
           onClick={() => setIsVaultPickerOpen(false)}
         >
-          <div 
+          <div
+            ref={vaultPickerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Add reference from Vault"
             className="bg-neutral-950 border border-neutral-800 rounded-2xl w-full max-w-xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl p-5 gap-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -4173,7 +4483,7 @@ export default function App() {
                             const updatedAudios = [
                               ...curAudios,
                               {
-                                id: aud.id || ('audio-vault-' + Date.now() + '-' + idx),
+                                id: aud.id || newId('audio-vault'),
                                 name: aud.name || `Memo from ${aud.sourceTask || 'Vault'}`,
                                 url: aud.url,
                                 duration: aud.duration || 1,
@@ -4220,7 +4530,11 @@ export default function App() {
           className="fixed inset-0 bg-black/85 backdrop-blur-sm z-50 flex items-center justify-center p-4"
           onClick={() => setLinkingAsset(null)}
         >
-          <div 
+          <div
+            ref={linkDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Link asset to task"
             className="bg-neutral-950 border border-neutral-800 rounded-2xl w-full max-w-lg max-h-[85vh] flex flex-col overflow-hidden shadow-2xl p-5 gap-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -4303,7 +4617,11 @@ export default function App() {
           className="fixed inset-0 bg-black/85 backdrop-blur-sm z-50 flex items-center justify-center p-4"
           onClick={() => setIsConfigModalOpen(false)}
         >
-          <div 
+          <div
+            ref={configDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Cloud sync setup"
             className="bg-neutral-950 border border-neutral-800 rounded-2xl w-full max-w-lg flex flex-col overflow-hidden shadow-2xl p-6 gap-5"
             onClick={e => e.stopPropagation()}
           >
@@ -4388,6 +4706,100 @@ export default function App() {
         </div>
       </nav>
 
+      {/* ── Delete everything everywhere (typed confirmation) ── */}
+      {isDeleteEverythingOpen && (
+        <div
+          className="fixed inset-0 z-[140] bg-black/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-6"
+          onClick={() => !isDeletingEverything && setIsDeleteEverythingOpen(false)}
+        >
+          <div
+            ref={deleteDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-everything-title"
+            className="w-full sm:max-w-md bg-neutral-950 border border-red-900/60 rounded-t-2xl sm:rounded-2xl shadow-2xl p-5 flex flex-col gap-4 pb-[max(1.25rem,env(safe-area-inset-bottom))]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <h3 id="delete-everything-title" className="font-bold text-white text-base">Delete everything everywhere?</h3>
+              <p className="text-sm text-neutral-400 mt-2 leading-relaxed">
+                This permanently deletes all your tasks and Vault files from your account, removes every file Manager stored in your
+                Google Drive, and clears every signed-in device. <strong className="text-red-300">It can't be undone.</strong>
+              </p>
+              <p className="text-xs text-neutral-500 mt-2">Tip: export a backup from Settings first if you might want anything back.</p>
+            </div>
+            <label className="flex flex-col gap-1.5 text-xs text-neutral-400">
+              Type <span className="font-mono text-white">DELETE</span> to confirm
+              <input
+                autoFocus
+                value={deleteEverythingText}
+                onChange={(e) => setDeleteEverythingText(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleDeleteEverything()}
+                className="bg-black text-sm text-white px-3 py-2.5 rounded-xl border border-neutral-800 focus:outline-none focus:border-red-500 font-mono"
+                autoComplete="off"
+                autoCapitalize="characters"
+              />
+            </label>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setIsDeleteEverythingOpen(false)}
+                disabled={isDeletingEverything}
+                className="px-4 py-2 rounded-xl text-sm text-neutral-300 hover:text-white hover:bg-neutral-900 transition disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleDeleteEverything}
+                disabled={deleteEverythingText.trim().toUpperCase() !== 'DELETE' || isDeletingEverything}
+                className="px-4 py-2 rounded-xl text-sm font-semibold bg-red-600 text-white hover:bg-red-500 transition disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {isDeletingEverything ? 'Deleting…' : 'Delete everything'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Keyboard shortcuts help ── */}
+      {showShortcuts && (
+        <div className="fixed inset-0 z-[140] bg-black/70 backdrop-blur-sm flex items-center justify-center p-6" onClick={() => setShowShortcuts(false)}>
+          <div
+            ref={shortcutsRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="shortcuts-title"
+            tabIndex={-1}
+            className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-2xl shadow-2xl p-5 flex flex-col gap-3 outline-none"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 id="shortcuts-title" className="font-bold text-white text-sm">Keyboard shortcuts</h3>
+              <button onClick={() => setShowShortcuts(false)} className="p-1.5 text-neutral-400 hover:text-white" aria-label="Close">
+                <X size={15} />
+              </button>
+            </div>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs">
+              {[
+                ['Ctrl K / N', 'New task (focus capture)'],
+                ['J / K', 'Next / previous card'],
+                ['X', 'Complete'],
+                ['S', 'Snooze'],
+                ['P', 'Pin / unpin'],
+                ['D', 'Demote'],
+                ['E / Enter', 'Open in Workstation'],
+                ['Esc', 'Close popup / clear selection'],
+                ['?', 'Show this list'],
+              ].map(([keys, label]) => (
+                <React.Fragment key={keys}>
+                  <dt><kbd className="font-mono text-[11px] text-white bg-neutral-900 border border-neutral-700 rounded px-1.5 py-0.5 whitespace-nowrap">{keys}</kbd></dt>
+                  <dd className="text-neutral-300 self-center">{label}</dd>
+                </React.Fragment>
+              ))}
+            </dl>
+          </div>
+        </div>
+      )}
+
       {/* ── Snooze picker ── */}
       {snoozeMenu && tasks.some(t => t.id === snoozeMenu.taskId) && (
         <SnoozeMenu
@@ -4424,6 +4836,10 @@ export default function App() {
             onClick={() => setMergeSourceId(null)}
           >
             <div
+              ref={mergeDialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Merge into another task"
               className="w-full sm:max-w-md bg-neutral-950 border border-neutral-800 rounded-t-2xl sm:rounded-2xl shadow-2xl p-4 flex flex-col gap-3 max-h-[80vh] pb-[max(1rem,env(safe-area-inset-bottom))]"
               onClick={(e) => e.stopPropagation()}
             >

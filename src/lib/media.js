@@ -1,3 +1,6 @@
+import { newId } from './ids.js';
+import { getShrinkPhotos } from './settings.js';
+
 export function formatFileSize(bytes) {
   if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
   return (bytes / 1024).toFixed(1) + ' KB';
@@ -19,15 +22,69 @@ function guessType(file) {
  * ~133 MB base64 string). db.js stores the bytes when the task is saved.
  * (Supports Ctrl+click multi-select.)
  */
-export async function readFilesAsAssets(fileList) {
-  return Array.from(fileList || []).map(file => ({
-    id: 'asset-' + Date.now().toString() + '-' + Math.random().toString(36).substring(2, 9),
-    name: file.name || 'Pasted file',
-    size: formatFileSize(file.size),
-    type: guessType(file),
-    url: URL.createObjectURL(file),
-    createdAt: Date.now()
+export async function readFilesAsAssets(fileList, { shrinkPhotos = getShrinkPhotos() } = {}) {
+  const files = Array.from(fileList || []);
+  return Promise.all(files.map(async (original) => {
+    const file = shrinkPhotos ? await shrinkPhoto(original) : original;
+    const asset = {
+      id: newId('asset'),
+      name: file.name || 'Pasted file',
+      size: formatFileSize(file.size),
+      type: guessType(file),
+      url: URL.createObjectURL(file),
+      createdAt: Date.now()
+    };
+    if (file !== original) asset.originalSize = formatFileSize(original.size);
+    return asset;
   }));
+}
+
+// ── Photo shrinking ──
+// Phone photos are 3–12 MB. Resized to at most 2560 px on the long side and
+// re-encoded as JPEG (quality 0.85) they're typically ~10x smaller with no
+// visible difference for notes and receipts. Only camera-style formats are
+// touched: PNG screenshots, GIFs and SVGs keep their exact pixels.
+const SHRINK_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/webp', 'image/heic', 'image/heif']);
+const SHRINK_MIN_BYTES = 1024 * 1024;
+const MAX_EDGE = 2560;
+const JPEG_QUALITY = 0.85;
+
+async function shrinkPhoto(file) {
+  if (!SHRINK_TYPES.has((file.type || '').toLowerCase()) || file.size < SHRINK_MIN_BYTES) return file;
+  if (typeof createImageBitmap !== 'function') return file;
+  let bitmap;
+  try {
+    // Applies the photo's EXIF rotation so portrait shots stay upright
+    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch {
+    return file; // format this browser can't decode (e.g. HEIC outside Safari)
+  }
+  try {
+    const scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const blob = await drawToJpeg(bitmap, width, height);
+    if (!blob || blob.size >= file.size) return file; // never make it bigger
+    const name = (file.name || 'photo').replace(/\.(jpe?g|webp|heic|heif)$/i, '') + '.jpg';
+    return new File([blob], name, { type: 'image/jpeg', lastModified: file.lastModified });
+  } catch {
+    return file;
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+async function drawToJpeg(bitmap, width, height) {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(width, height);
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
+    return canvas.convertToBlob({ type: 'image/jpeg', quality: JPEG_QUALITY });
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
+  return new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', JPEG_QUALITY));
 }
 
 // Convert Base64 DataURL to memory-safe Blob Object URL (fixes large PDF Chrome 2MB URL length limit)

@@ -33,6 +33,11 @@ export const getPendingChangeCount = forward('getPendingChangeCount', 0);
 export const downloadVaultAsset = forward('downloadVaultAsset', () => {
   throw new Error('Cloud sync is not configured.');
 });
+export const getDriveUsage = forward('getDriveUsage', () => {
+  throw new Error('Cloud sync is not configured.');
+});
+export const deleteDriveFiles = forward('deleteDriveFiles', 0);
+export const deleteAllCloudData = forward('deleteAllCloudData');
 
 /** Subscribes to sync.js events; works before the module has loaded. */
 export function onSyncEvent(cb) {

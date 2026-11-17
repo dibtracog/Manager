@@ -8,6 +8,7 @@ import {
   uploadToDriveAppData,
   downloadFromDriveAppData,
   deleteFromDriveAppData,
+  listAppDataFiles,
   DriveAuthError,
 } from './googleDrive.js';
 import { getKeepFilesOffline, setKeepFilesOffline } from './settings.js';
@@ -344,6 +345,41 @@ function handleDriveError(err) {
 // Full sync
 // ══════════════════════════════════════════════════════════════════════════
 
+// Supabase returns at most 1000 rows per request, so lists are paged. (Before
+// paging, rows past the first 1000 looked "deleted elsewhere" to the sync.)
+const PAGE_SIZE = 1000;
+const ID_CHUNK = 100;
+
+async function fetchAllRows(table, columns, userId) {
+  const rows = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from(table)
+      .select(columns)
+      .eq('user_id', userId)
+      .order('id')
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) return { data: null, error };
+    rows.push(...(data || []));
+    if (!data || data.length < PAGE_SIZE) break;
+  }
+  return { data: rows, error: null };
+}
+
+async function fetchRowsByIds(table, ids, userId) {
+  const rows = [];
+  for (let i = 0; i < ids.length; i += ID_CHUNK) {
+    const { data, error } = await supabase
+      .from(table)
+      .select('*')
+      .eq('user_id', userId)
+      .in('id', ids.slice(i, i + ID_CHUNK));
+    if (error) return { data: rows, error };
+    rows.push(...(data || []));
+  }
+  return { data: rows, error: null };
+}
+
 /**
  * Synchronizes local IndexedDB tasks and vault with Supabase & Google Drive.
  *
@@ -372,26 +408,40 @@ export async function syncAllData(user) {
     // ==========================================
     // 1. Sync Tasks
     // ==========================================
+    // Fetch only ids + timestamps for everything (paged), then full rows just
+    // for what changed. Downloading every task's data on each sync grew forever.
     const localTasks = await getAllTasksFromDB();
-    const { data: cloudTasks, error: taskErr } = await supabase
-      .from('manager_tasks')
-      .select('*')
-      .eq('user_id', user.id);
+    const { data: cloudTasks, error: taskErr } = await fetchAllRows('manager_tasks', 'id, updated_at', user.id);
 
     if (taskErr) {
       failures++;
       console.warn('Error fetching cloud tasks:', taskErr);
     } else {
-      const cloudTaskMap = new Map((cloudTasks || []).map(t => [t.id, t]));
+      const cloudTaskMap = new Map(cloudTasks.map(t => [t.id, t]));
       const localTaskMap = new Map(localTasks.map(t => [t.id, t]));
 
+      const changedIds = cloudTasks
+        .filter(row => !pendingTaskDeletes.has(row.id))
+        .filter(row => {
+          const local = localTaskMap.get(row.id);
+          return !local || rowTimestamp(row) > taskTimestamp(local);
+        })
+        .map(row => row.id);
+      const { data: fullRows, error: fullErr } = await fetchRowsByIds('manager_tasks', changedIds, user.id);
+      if (fullErr) {
+        failures++;
+        console.warn('Error fetching changed tasks:', fullErr);
+      }
+      const fullById = new Map((fullRows || []).map(r => [r.id, r]));
+
       // Pull: cloud → local when cloud is newer
-      for (const cloudRow of cloudTasks || []) {
+      for (const cloudRow of cloudTasks) {
         if (pendingTaskDeletes.has(cloudRow.id)) continue;
         const local = localTaskMap.get(cloudRow.id);
         const cloudTs = rowTimestamp(cloudRow);
         if (!local || cloudTs > taskTimestamp(local)) {
-          await saveTaskToDB(taskFromRow(cloudRow, local));
+          const full = fullById.get(cloudRow.id);
+          if (full) await saveTaskToDB(taskFromRow(full, local));
         } else if (cloudTs === taskTimestamp(local) && local._syncedAt !== cloudTs) {
           await saveTaskToDB({ ...local, _syncedAt: cloudTs });
         }
@@ -427,25 +477,38 @@ export async function syncAllData(user) {
     // 2. Sync Vault Assets (with Google Drive)
     // ==========================================
     const localVault = await getAllVaultAssetsFromDB();
-    const { data: cloudVault, error: vaultErr } = await supabase
-      .from('manager_vault')
-      .select('*')
-      .eq('user_id', user.id);
+    const { data: cloudVault, error: vaultErr } = await fetchAllRows('manager_vault', 'id, updated_at, drive_file_id', user.id);
 
     if (vaultErr) {
       failures++;
       console.warn('Error fetching cloud vault assets:', vaultErr);
     } else {
-      const cloudVaultMap = new Map((cloudVault || []).map(v => [v.id, v]));
+      const cloudVaultMap = new Map(cloudVault.map(v => [v.id, v]));
       const localVaultMap = new Map(localVault.map(v => [v.id, v]));
 
+      const changedVaultIds = cloudVault
+        .filter(row => !pendingVaultDeletes.has(row.id))
+        .filter(row => {
+          const local = localVaultMap.get(row.id);
+          return !local || rowTimestamp(row) > assetTimestamp(local);
+        })
+        .map(row => row.id);
+      const { data: fullVaultRows, error: fullVaultErr } = await fetchRowsByIds('manager_vault', changedVaultIds, user.id);
+      if (fullVaultErr) {
+        failures++;
+        console.warn('Error fetching changed vault assets:', fullVaultErr);
+      }
+      const fullVaultById = new Map((fullVaultRows || []).map(r => [r.id, r]));
+
       // Pull: cloud → local
-      for (const cloudRow of cloudVault || []) {
-        if (pendingVaultDeletes.has(cloudRow.id)) continue;
-        const local = localVaultMap.get(cloudRow.id);
-        const cloudTs = rowTimestamp(cloudRow);
+      for (const metaRow of cloudVault) {
+        if (pendingVaultDeletes.has(metaRow.id)) continue;
+        const local = localVaultMap.get(metaRow.id);
+        const cloudTs = rowTimestamp(metaRow);
 
         if (!local || cloudTs > assetTimestamp(local)) {
+          const cloudRow = fullVaultById.get(metaRow.id);
+          if (!cloudRow) continue;
           const merged = vaultFromRow(cloudRow, local);
 
           // Fetch the blob from Drive now only if "keep all files offline" is on;
@@ -695,6 +758,82 @@ export async function downloadVaultAsset(asset) {
     handleDriveError(err);
     throw err;
   }
+}
+
+// ── Google Drive usage & clean-up ──
+const ORPHAN_MIN_AGE_MS = 60 * 60 * 1000; // never touch files uploaded in the last hour
+
+/**
+ * Drive space used by Manager, plus files nothing refers to any more
+ * (left behind by failed uploads or deletes from before the delete queue).
+ * Returns { totalBytes, fileCount, orphans: [{ id, name, size }], orphanBytes }.
+ */
+export async function getDriveUsage(user) {
+  const providerToken = await getGoogleProviderToken();
+  if (!providerToken) throw new DriveAuthError('Google Drive needs to be reconnected.');
+  try {
+    const files = await listAppDataFiles(providerToken);
+    // Files referenced by the cloud Vault, this device's Vault, or queued for deletion
+    const referenced = new Set();
+    const { data: rows, error } = await fetchAllRows('manager_vault', 'id, drive_file_id', user.id);
+    if (error) throw error;
+    rows.forEach(r => r.drive_file_id && referenced.add(r.drive_file_id));
+    (await getAllVaultAssetsFromDB()).forEach(v => v.driveFileId && referenced.add(v.driveFileId));
+    readOutbox().vault.forEach(v => v.driveFileId && referenced.add(v.driveFileId));
+    const now = Date.now();
+    const orphans = files.filter(f => !referenced.has(f.id) && (!f.createdTime || now - f.createdTime > ORPHAN_MIN_AGE_MS));
+    return {
+      totalBytes: files.reduce((sum, f) => sum + f.size, 0),
+      fileCount: files.length,
+      orphans,
+      orphanBytes: orphans.reduce((sum, f) => sum + f.size, 0),
+    };
+  } catch (err) {
+    handleDriveError(err);
+    throw err;
+  }
+}
+
+/** Deletes the given Drive file ids; returns how many were removed. */
+export async function deleteDriveFiles(fileIds) {
+  const providerToken = await getGoogleProviderToken();
+  if (!providerToken) throw new DriveAuthError('Google Drive needs to be reconnected.');
+  let removed = 0;
+  for (const id of fileIds) {
+    try {
+      await deleteFromDriveAppData(id, providerToken);
+      removed++;
+    } catch (err) {
+      handleDriveError(err);
+      if (err instanceof DriveAuthError) throw err;
+      console.warn(`Could not delete Drive file ${id}:`, err);
+    }
+  }
+  return removed;
+}
+
+/**
+ * Deletes ALL of this user's Manager data in the cloud: tasks, Vault rows and
+ * every file in the app's Drive folder. Other signed-in devices clear theirs
+ * through realtime delete events. The caller clears this device afterwards.
+ */
+export async function deleteAllCloudData(user) {
+  if (!isSupabaseConfigured || !supabase || !user) return;
+  const providerToken = await getGoogleProviderToken();
+  if (!providerToken) throw new DriveAuthError('Reconnect Google Drive first, so its files can be deleted too.');
+
+  const files = await listAppDataFiles(providerToken).catch(err => {
+    handleDriveError(err);
+    throw err;
+  });
+  for (const f of files) await deleteFromDriveAppData(f.id, providerToken);
+
+  const { error: tasksErr } = await supabase.from('manager_tasks').delete().eq('user_id', user.id);
+  if (tasksErr) throw tasksErr;
+  const { error: vaultErr } = await supabase.from('manager_vault').delete().eq('user_id', user.id);
+  if (vaultErr) throw vaultErr;
+
+  writeOutbox({ tasks: [], vault: [], driveFiles: [] });
 }
 
 /** Number of local changes not yet confirmed by the cloud (edits + queued deletes). */
