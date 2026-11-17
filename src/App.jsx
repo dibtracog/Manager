@@ -1,17 +1,16 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { 
-  Plus, 
-  Mic, 
+import {
+  Plus,
+  Mic,
   Square,
-  Paperclip, 
-  Image as ImageIcon, 
-  ArrowDown, 
-  CheckCircle2, 
-  Settings, 
-  Download, 
-  Upload, 
+  Paperclip,
+  Image as ImageIcon,
+  ArrowDown,
+  CheckCircle2,
+  Settings,
+  Download,
+  Upload,
   Trash2,
-  Check,
   Search,
   Hash,
   X,
@@ -22,35 +21,19 @@ import {
   Eye,
   PanelRightClose,
   PanelRightOpen,
-  Maximize2,
-  Minimize2,
-  Move,
-  GripVertical,
-  ExternalLink,
   Link2Off,
   Pencil,
-  Bold,
-  Italic,
-  Heading1,
-  Heading2,
   List,
-  ListOrdered,
-  CheckSquare,
-  Quote,
-  Code,
   FileText,
   Volume2,
-  Minus,
   Link,
   Filter,
   HardDrive,
   LayoutGrid,
-  ListFilter,
   Cloud,
   CloudOff,
   RefreshCw,
-  LogOut,
-  User as UserIcon
+  LogOut
 } from 'lucide-react';
 import { 
   getAllTasksFromDB, 
@@ -59,7 +42,8 @@ import {
   clearAllTasksInDB,
   getAllVaultAssetsFromDB,
   saveVaultAssetToDB,
-  deleteVaultAssetFromDB
+  deleteVaultAssetFromDB,
+  prepareStorage
 } from './db.js';
 import { calculateRelevanceScore, calculateTopFocusCount } from './formula.js';
 import { 
@@ -81,1212 +65,17 @@ import {
   cancelPendingDeletes
 } from './lib/sync.js';
 import { GoogleIcon } from './components/GoogleIcon.jsx';
-
-// Asynchronously read multiple desktop files as base64 DataURLs (supports Ctrl+LMB multi-select)
-const readFilesAsDataURLs = async (fileList) => {
-  const files = Array.from(fileList || []);
-  return Promise.all(
-    files.map(file => {
-      return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          resolve({
-            id: 'asset-' + Date.now().toString() + '-' + Math.random().toString(36).substring(2, 9),
-            name: file.name,
-            size: (file.size / 1024).toFixed(1) + ' KB',
-            type: file.type || (file.name.endsWith('.pdf') ? 'application/pdf' : file.name.endsWith('.svg') ? 'image/svg+xml' : 'text/plain'),
-            url: ev.target.result,
-            createdAt: Date.now()
-          });
-        };
-        reader.readAsDataURL(file);
-      });
-    })
-  );
-};
-
-// Convert Base64 DataURL to memory-safe Blob Object URL (fixes large PDF Chrome 2MB URL length limit)
-export function dataUrlToBlobUrl(dataUrl) {
-  if (!dataUrl || typeof dataUrl !== 'string') return dataUrl;
-  if (!dataUrl.startsWith('data:')) return dataUrl;
-  try {
-    const parts = dataUrl.split(',');
-    const mimeMatch = parts[0].match(/:(.*?);/);
-    const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
-    const bstr = atob(parts[1]);
-    let n = bstr.length;
-    const u8arr = new Uint8Array(n);
-    while (n--) {
-      u8arr[n] = bstr.charCodeAt(n);
-    }
-    const blob = new Blob([u8arr], { type: mime });
-    return URL.createObjectURL(blob);
-  } catch (err) {
-    console.error('Failed to convert dataURL to blobURL', err);
-    return dataUrl;
-  }
-}
-
-// Inline Markdown formatter for text elements
-function formatInlineMarkdown(text) {
-  if (!text) return text;
-  const parts = [];
-  let remaining = text;
-  let key = 0;
-
-  while (remaining) {
-    const codeMatch = remaining.match(/^`([^`]+)`/);
-    if (codeMatch) {
-      parts.push(<code key={key++} className="bg-neutral-900 text-neutral-200 px-1.5 py-0.5 rounded font-mono text-xs border border-neutral-800">{codeMatch[1]}</code>);
-      remaining = remaining.substring(codeMatch[0].length);
-      continue;
-    }
-    const boldMatch = remaining.match(/^\*\*([^*]+)\*\*/);
-    if (boldMatch) {
-      parts.push(<strong key={key++} className="text-white font-bold">{boldMatch[1]}</strong>);
-      remaining = remaining.substring(boldMatch[0].length);
-      continue;
-    }
-    const italicMatch = remaining.match(/^\*([^*]+)\*/);
-    if (italicMatch) {
-      parts.push(<em key={key++} className="text-neutral-300 italic">{italicMatch[1]}</em>);
-      remaining = remaining.substring(italicMatch[0].length);
-      continue;
-    }
-    const strikeMatch = remaining.match(/^~~([^~]+)~~/);
-    if (strikeMatch) {
-      parts.push(<del key={key++} className="line-through text-neutral-500">{strikeMatch[1]}</del>);
-      remaining = remaining.substring(strikeMatch[0].length);
-      continue;
-    }
-
-    const nextSpecial = remaining.search(/[`*_~]/);
-    if (nextSpecial === -1) {
-      parts.push(remaining);
-      break;
-    } else if (nextSpecial === 0) {
-      parts.push(remaining[0]);
-      remaining = remaining.substring(1);
-    } else {
-      parts.push(remaining.substring(0, nextSpecial));
-      remaining = remaining.substring(nextSpecial);
-    }
-  }
-  return parts;
-}
-
-// Obsidian-Grade Live Preview Scratchpad (Updates in real time; active line shows raw markdown; inactive lines show styled preview; NO horizontal rules under headings)
-function ObsidianLiveEditor({ value, onChange }) {
-  const [activeLineIndex, setActiveLineIndex] = useState(null);
-  const [isFullSourceMode, setIsFullSourceMode] = useState(false);
-  const lineInputRefs = useRef({});
-  const rawTextareaRef = useRef(null);
-
-  const lines = useMemo(() => {
-    const val = value || '';
-    const splitLines = val.split('\n');
-    return splitLines.length > 0 ? splitLines : [''];
-  }, [value]);
-
-  const words = (value || '').trim() ? (value || '').trim().split(/\s+/).length : 0;
-  const chars = (value || '').length;
-
-  // Auto-focus input when activeLineIndex changes
-  useEffect(() => {
-    if (activeLineIndex !== null && lineInputRefs.current[activeLineIndex]) {
-      const el = lineInputRefs.current[activeLineIndex];
-      el.focus();
-    }
-  }, [activeLineIndex]);
-
-  const updateLine = (index, newText) => {
-    const newLines = [...lines];
-    newLines[index] = newText;
-    onChange(newLines.join('\n'));
-  };
-
-  const toggleCheckbox = (index) => {
-    const line = lines[index];
-    if (!line) return;
-    let updatedLine = line;
-    if (/^\s*-\s*\[ \]/.test(line)) {
-      updatedLine = line.replace(/(\s*-\s*\[) \]/, '$1x]');
-    } else if (/^\s*-\s*\[[xX]\]/.test(line)) {
-      updatedLine = line.replace(/(\s*-\s*\[)[xX]\]/, '$1 ]');
-    }
-    updateLine(index, updatedLine);
-  };
-
-  const handleLineKeyDown = (e, index) => {
-    const input = e.target;
-    const val = input.value;
-    const start = input.selectionStart;
-
-    // Smart Enter list & checklist continuation
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      const currentLine = val;
-      const leftPart = currentLine.substring(0, start);
-      const rightPart = currentLine.substring(start);
-
-      let nextPrefix = '';
-      const checkMatch = leftPart.match(/^(\s*)-\s*\[([ xX])\]\s*(.*)$/);
-      if (checkMatch) {
-        const indent = checkMatch[1] || '';
-        const content = checkMatch[3];
-        if (!content.trim() && !rightPart.trim()) {
-          // Empty checkbox on Enter -> clear checkbox prefix
-          updateLine(index, '');
-          return;
-        }
-        nextPrefix = `${indent}- [ ] `;
-      } else {
-        const bulletMatch = leftPart.match(/^(\s*)[-*]\s+(.*)$/);
-        if (bulletMatch) {
-          const indent = bulletMatch[1] || '';
-          const content = bulletMatch[2];
-          if (!content.trim() && !rightPart.trim()) {
-            updateLine(index, '');
-            return;
-          }
-          nextPrefix = `${indent}- `;
-        } else {
-          const numMatch = leftPart.match(/^(\s*)(\d+)\.\s+(.*)$/);
-          if (numMatch) {
-            const indent = numMatch[1] || '';
-            const num = parseInt(numMatch[2], 10);
-            const content = numMatch[3];
-            if (!content.trim() && !rightPart.trim()) {
-              updateLine(index, '');
-              return;
-            }
-            nextPrefix = `${indent}${num + 1}. `;
-          } else {
-            const quoteMatch = leftPart.match(/^(\s*)>\s+(.*)$/);
-            if (quoteMatch) {
-              const indent = quoteMatch[1] || '';
-              const content = quoteMatch[2];
-              if (!content.trim() && !rightPart.trim()) {
-                updateLine(index, '');
-                return;
-              }
-              nextPrefix = `${indent}> `;
-            }
-          }
-        }
-      }
-
-      const newLines = [...lines];
-      newLines[index] = leftPart;
-      newLines.splice(index + 1, 0, nextPrefix + rightPart);
-      onChange(newLines.join('\n'));
-      setActiveLineIndex(index + 1);
-      return;
-    }
-
-    // Backspace: merge with previous line if at start
-    if (e.key === 'Backspace' && start === 0) {
-      if (index > 0) {
-        e.preventDefault();
-        const prevLine = lines[index - 1];
-        const prevLen = prevLine.length;
-        const newLines = [...lines];
-        newLines[index - 1] = prevLine + val;
-        newLines.splice(index, 1);
-        onChange(newLines.join('\n'));
-        setActiveLineIndex(index - 1);
-        setTimeout(() => {
-          const prevEl = lineInputRefs.current[index - 1];
-          if (prevEl) prevEl.setSelectionRange(prevLen, prevLen);
-        }, 10);
-      }
-      return;
-    }
-
-    // Arrow navigation between lines
-    if (e.key === 'ArrowUp') {
-      if (index > 0) {
-        e.preventDefault();
-        setActiveLineIndex(index - 1);
-      }
-      return;
-    }
-    if (e.key === 'ArrowDown') {
-      if (index < lines.length - 1) {
-        e.preventDefault();
-        setActiveLineIndex(index + 1);
-      }
-      return;
-    }
-
-    // Tab / Shift+Tab indentation
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      if (e.shiftKey) {
-        if (val.startsWith('  ')) {
-          updateLine(index, val.substring(2));
-        }
-      } else {
-        updateLine(index, '  ' + val);
-      }
-      return;
-    }
-
-    // Ctrl+B / Cmd+B for bold
-    if ((e.ctrlKey || e.metaKey) && (e.key === 'b' || e.key === 'B')) {
-      e.preventDefault();
-      const end = input.selectionEnd;
-      const selected = val.substring(start, end) || 'bold';
-      const replacement = `**${selected}**`;
-      updateLine(index, val.substring(0, start) + replacement + val.substring(end));
-      return;
-    }
-
-    // Ctrl+I / Cmd+I for italic
-    if ((e.ctrlKey || e.metaKey) && (e.key === 'i' || e.key === 'I')) {
-      e.preventDefault();
-      const end = input.selectionEnd;
-      const selected = val.substring(start, end) || 'italic';
-      const replacement = `*${selected}*`;
-      updateLine(index, val.substring(0, start) + replacement + val.substring(end));
-      return;
-    }
-
-    // Escape to blur and show rendered output
-    if (e.key === 'Escape') {
-      setActiveLineIndex(null);
-    }
-  };
-
-  const insertToolbarFormat = (prefix, suffix = '', placeholder = '') => {
-    const targetIdx = activeLineIndex !== null ? activeLineIndex : lines.length - 1;
-    const currentText = lines[targetIdx] || '';
-    const newText = currentText ? `${currentText}\n${prefix}${placeholder}${suffix}` : `${prefix}${placeholder}${suffix}`;
-    
-    if (activeLineIndex !== null) {
-      updateLine(targetIdx, `${prefix}${currentText || placeholder}${suffix}`);
-    } else {
-      const newLines = [...lines, `${prefix}${placeholder}${suffix}`];
-      onChange(newLines.join('\n'));
-      setActiveLineIndex(newLines.length - 1);
-    }
-  };
-
-  // Render inactive preview for a specific line
-  const renderInactiveLine = (line, idx) => {
-    // Empty line click target
-    if (!line || !line.trim()) {
-      return (
-        <div 
-          onClick={() => setActiveLineIndex(idx)}
-          className="h-6 w-full hover:bg-neutral-900/40 rounded cursor-text transition-colors"
-          title="Click to write here"
-        />
-      );
-    }
-
-    // Divider
-    if (/^(\s*[-*_]\s*){3,}$/.test(line)) {
-      return (
-        <div onClick={() => setActiveLineIndex(idx)} className="cursor-text py-1 group">
-          <hr className="border-neutral-800 group-hover:border-neutral-600 transition" />
-        </div>
-      );
-    }
-
-    // Headings (NO horizontal rule / border-b)
-    if (line.startsWith('# ')) {
-      return (
-        <h1 
-          onClick={() => setActiveLineIndex(idx)}
-          className="text-xl font-bold text-white py-1 cursor-text hover:text-neutral-100 transition"
-        >
-          {formatInlineMarkdown(line.slice(2))}
-        </h1>
-      );
-    }
-
-    if (line.startsWith('## ')) {
-      return (
-        <h2 
-          onClick={() => setActiveLineIndex(idx)}
-          className="text-lg font-bold text-neutral-100 py-1 cursor-text hover:text-white transition"
-        >
-          {formatInlineMarkdown(line.slice(3))}
-        </h2>
-      );
-    }
-
-    if (line.startsWith('### ')) {
-      return (
-        <h3 
-          onClick={() => setActiveLineIndex(idx)}
-          className="text-base font-semibold text-neutral-200 py-0.5 cursor-text hover:text-white transition"
-        >
-          {formatInlineMarkdown(line.slice(4))}
-        </h3>
-      );
-    }
-
-    // Interactive Checklist
-    const checkMatch = line.match(/^(\s*)-\s*\[([ xX])\]\s*(.*)$/);
-    if (checkMatch) {
-      const isChecked = checkMatch[2].toLowerCase() === 'x';
-      return (
-        <div 
-          onClick={() => setActiveLineIndex(idx)}
-          className="flex items-start gap-2.5 py-0.5 group cursor-text"
-        >
-          <input 
-            type="checkbox"
-            checked={isChecked}
-            onChange={(e) => {
-              e.stopPropagation();
-              toggleCheckbox(idx);
-            }}
-            onClick={(e) => e.stopPropagation()}
-            className="mt-1 h-3.5 w-3.5 rounded border-neutral-700 bg-black text-white cursor-pointer accent-white"
-          />
-          <span className={`text-xs sm:text-sm leading-relaxed transition ${isChecked ? 'line-through text-neutral-500' : 'text-neutral-200 group-hover:text-white'}`}>
-            {formatInlineMarkdown(checkMatch[3])}
-          </span>
-        </div>
-      );
-    }
-
-    // Bullet item
-    const bulletMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
-    if (bulletMatch) {
-      return (
-        <div 
-          onClick={() => setActiveLineIndex(idx)}
-          className="flex items-start gap-2 py-0.5 pl-2 cursor-text group"
-        >
-          <span className="text-neutral-500 select-none text-xs leading-relaxed">•</span>
-          <span className="text-xs sm:text-sm text-neutral-200 group-hover:text-white leading-relaxed">
-            {formatInlineMarkdown(bulletMatch[2])}
-          </span>
-        </div>
-      );
-    }
-
-    // Numbered item
-    const numMatch = line.match(/^(\s*)(\d+)\.\s+(.*)$/);
-    if (numMatch) {
-      return (
-        <div 
-          onClick={() => setActiveLineIndex(idx)}
-          className="flex items-start gap-2 py-0.5 pl-2 cursor-text group"
-        >
-          <span className="text-neutral-500 select-none text-xs font-mono">{numMatch[2]}.</span>
-          <span className="text-xs sm:text-sm text-neutral-200 group-hover:text-white leading-relaxed">
-            {formatInlineMarkdown(numMatch[3])}
-          </span>
-        </div>
-      );
-    }
-
-    // Blockquote
-    if (line.startsWith('>')) {
-      return (
-        <blockquote 
-          onClick={() => setActiveLineIndex(idx)}
-          className="border-l-2 border-neutral-600 pl-3 py-1 my-1 text-neutral-300 italic bg-neutral-900/30 rounded-r text-xs sm:text-sm cursor-text hover:border-neutral-400 transition"
-        >
-          {formatInlineMarkdown(line.slice(1).trim())}
-        </blockquote>
-      );
-    }
-
-    // Regular line
-    return (
-      <p 
-        onClick={() => setActiveLineIndex(idx)}
-        className="text-xs sm:text-sm text-neutral-300 leading-relaxed py-0.5 cursor-text hover:text-white transition"
-      >
-        {formatInlineMarkdown(line)}
-      </p>
-    );
-  };
-
-  return (
-    <div className="flex flex-col gap-2 pt-2 border-t border-neutral-800/80">
-      
-      {/* Obsidian Header Toolbar */}
-      <div className="flex items-center justify-between gap-2 flex-wrap pb-1">
-        
-        {/* Left: Live Status & Source Mode Switcher */}
-        <div className="flex items-center gap-3">
-          <div className="flex items-center bg-neutral-950 p-1 rounded-xl border border-neutral-800 text-xs">
-            <button
-              onClick={() => setIsFullSourceMode(false)}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg font-semibold transition ${
-                !isFullSourceMode ? 'bg-white text-black shadow' : 'text-neutral-400 hover:text-white'
-              }`}
-              title="Obsidian Live Preview: Active line is raw source; inactive lines are rendered output"
-            >
-              <Eye size={12} />
-              <span>Live Preview</span>
-            </button>
-            <button
-              onClick={() => setIsFullSourceMode(true)}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg font-semibold transition ${
-                isFullSourceMode ? 'bg-white text-black shadow' : 'text-neutral-400 hover:text-white'
-              }`}
-              title="Full Raw Markdown Editor"
-            >
-              <Pencil size={12} />
-              <span>Source</span>
-            </button>
-          </div>
-
-          <div className="text-[11px] text-neutral-500 font-mono hidden sm:inline">
-            {words} words • {chars} chars
-          </div>
-        </div>
-
-        {/* Right: Formatting Tools */}
-        <div className="flex items-center gap-1 bg-neutral-950 p-1 rounded-xl border border-neutral-800 text-neutral-400">
-          <button 
-            onClick={() => insertToolbarFormat('**', '**', 'bold')} 
-            title="Bold (Ctrl+B)" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Bold size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('*', '*', 'italic')} 
-            title="Italic (Ctrl+I)" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Italic size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('# ', '', 'Heading 1')} 
-            title="Heading 1" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Heading1 size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('## ', '', 'Heading 2')} 
-            title="Heading 2" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Heading2 size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('- [ ] ', '', 'New task')} 
-            title="Task Checklist" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <CheckSquare size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('- ', '', 'List item')} 
-            title="Bullet List" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <List size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('1. ', '', 'Numbered item')} 
-            title="Numbered List" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <ListOrdered size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('> ', '', 'Quote')} 
-            title="Blockquote" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Quote size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('`', '`', 'code')} 
-            title="Inline Code" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Code size={13} />
-          </button>
-          <button 
-            onClick={() => insertToolbarFormat('\n---\n', '', '')} 
-            title="Divider" 
-            className="p-1.5 rounded-lg hover:bg-neutral-900 hover:text-white transition"
-          >
-            <Minus size={13} />
-          </button>
-        </div>
-
-      </div>
-
-      {/* Editor Body */}
-      {isFullSourceMode ? (
-        <textarea 
-          ref={rawTextareaRef}
-          value={value || ''}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder="Type markdown notes, thoughts, checklists (- [ ]), or headings (#)..."
-          rows={10}
-          className="w-full bg-neutral-950 text-white placeholder-neutral-600 text-xs sm:text-sm p-4 rounded-xl border border-neutral-800 focus:outline-none focus:border-white leading-relaxed resize-none font-mono"
-        />
-      ) : (
-        <div 
-          className="w-full bg-neutral-950 min-h-[220px] max-h-[460px] overflow-y-auto p-4 rounded-xl border border-neutral-800 flex flex-col gap-0.5"
-          onClick={(e) => {
-            // If clicking empty container padding at bottom, focus last line or append
-            if (e.target === e.currentTarget) {
-              if (lines.length === 0 || (lines.length === 1 && !lines[0])) {
-                setActiveLineIndex(0);
-              } else {
-                const newLines = [...lines, ''];
-                onChange(newLines.join('\n'));
-                setActiveLineIndex(newLines.length - 1);
-              }
-            }
-          }}
-        >
-          {lines.map((line, idx) => {
-            const isActive = activeLineIndex === idx;
-
-            if (isActive) {
-              return (
-                <div key={idx} className="w-full py-0.5 flex items-center gap-2">
-                  <span className="text-[10px] text-neutral-600 font-mono select-none w-5 text-right shrink-0">
-                    {idx + 1}
-                  </span>
-                  <input
-                    ref={(el) => (lineInputRefs.current[idx] = el)}
-                    type="text"
-                    value={line}
-                    onChange={(e) => updateLine(idx, e.target.value)}
-                    onKeyDown={(e) => handleLineKeyDown(e, idx)}
-                    onBlur={() => {
-                      // Slight timeout so click on another line registers before blur resets
-                      setTimeout(() => {
-                        setActiveLineIndex((current) => (current === idx ? null : current));
-                      }, 150);
-                    }}
-                    className="flex-1 bg-black text-white font-mono text-xs sm:text-sm px-2.5 py-1 rounded-lg border border-neutral-700 focus:border-white focus:outline-none"
-                    placeholder="Type markdown or text..."
-                  />
-                </div>
-              );
-            }
-
-            return (
-              <div key={idx} className="w-full group/line flex items-start gap-2">
-                <span className="text-[10px] text-neutral-700 font-mono select-none w-5 text-right shrink-0 opacity-0 group-hover/line:opacity-100 transition pt-1">
-                  {idx + 1}
-                </span>
-                <div className="flex-1 min-w-0">
-                  {renderInactiveLine(line, idx)}
-                </div>
-              </div>
-            );
-          })}
-
-          {/* Bottom click area to append new line */}
-          <div 
-            onClick={() => {
-              const newLines = [...lines, ''];
-              onChange(newLines.join('\n'));
-              setActiveLineIndex(newLines.length - 1);
-            }}
-            className="py-3 text-neutral-600 hover:text-neutral-400 text-xs cursor-text flex items-center gap-1.5 mt-2 transition"
-          >
-            <Plus size={12} />
-            <span>Click to add line or note...</span>
-          </div>
-        </div>
-      )}
-
-    </div>
-  );
-}
-
-// Dynamic In-App Delete Confirmation Button (tick / confirm? on second click, zero browser popups)
-function ConfirmDeleteButton({ 
-  onConfirm, 
-  title = "Delete", 
-  confirmTitle = "Click tick to confirm deletion",
-  className = "p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition",
-  confirmClassName = "p-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white transition animate-pulse shadow-md shadow-red-950",
-  iconSize = 13,
-  showText = false,
-  confirmText = "Confirm?",
-  defaultText = "Delete",
-  timeoutMs = 4000,
-  children
-}) {
-  const [isConfirming, setIsConfirming] = useState(false);
-  const timerRef = useRef(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, []);
-
-  const handleClick = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-
-    if (isConfirming) {
-      if (timerRef.current) clearTimeout(timerRef.current);
-      setIsConfirming(false);
-      onConfirm();
-    } else {
-      setIsConfirming(true);
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => {
-        setIsConfirming(false);
-      }, timeoutMs);
-    }
-  };
-
-  return (
-    <button
-      onClick={handleClick}
-      title={isConfirming ? confirmTitle : title}
-      className={isConfirming ? confirmClassName : className}
-    >
-      {isConfirming ? (
-        showText || children ? (
-          <span className="flex items-center gap-1.5 font-bold text-xs">
-            <Check size={iconSize} className="stroke-[3]" />
-            <span>{confirmText}</span>
-          </span>
-        ) : (
-          <Check size={iconSize} className="stroke-[3]" />
-        )
-      ) : children ? (
-        children
-      ) : showText ? (
-        <span className="flex items-center gap-1.5 font-medium text-xs">
-          <Trash2 size={iconSize} />
-          <span>{defaultText}</span>
-        </span>
-      ) : (
-        <Trash2 size={iconSize} />
-      )}
-    </button>
-  );
-}
-
-// Desktop-Grade Dynamic Floating Studio Window (Movable, Resizable, Fullscreen, Native Blob URL for large PDFs)
-function FloatingStudioWindow({ item, onClose }) {
-  const [pos, setPos] = useState({ x: 80, y: 50 });
-  const [size, setSize] = useState({ width: 880, height: 600 });
-  const [isMaximized, setIsMaximized] = useState(false);
-  const [blobUrl, setBlobUrl] = useState(null);
-  const [isInteracting, setIsInteracting] = useState(null); // 'drag' | 'resize' | null
-  const rafRef = useRef(null);
-
-  useEffect(() => {
-    if (item?.url) {
-      const safeUrl = dataUrlToBlobUrl(item.url);
-      setBlobUrl(safeUrl);
-      return () => {
-        if (safeUrl && safeUrl.startsWith('blob:')) {
-          URL.revokeObjectURL(safeUrl);
-        }
-      };
-    }
-  }, [item?.url]);
-
-  // Center window on initial appearance
-  useEffect(() => {
-    const defaultW = Math.min(920, window.innerWidth - 60);
-    const defaultH = Math.min(680, window.innerHeight - 80);
-    setSize({ width: defaultW, height: defaultH });
-    setPos({
-      x: Math.max(20, Math.floor((window.innerWidth - defaultW) / 2)),
-      y: Math.max(30, Math.floor((window.innerHeight - defaultH) / 2))
-    });
-  }, []);
-
-  // Draggable Titlebar (with requestAnimationFrame and pointer event isolation)
-  const handleMouseDownDrag = (e) => {
-    if (isMaximized) return;
-    if (e.target.closest('button') || e.target.closest('a')) return;
-    e.preventDefault();
-    setIsInteracting('drag');
-
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const startPosX = pos.x;
-    const startPosY = pos.y;
-
-    const handleMouseMove = (moveEvent) => {
-      const dx = moveEvent.clientX - startX;
-      const dy = moveEvent.clientY - startY;
-      const nextX = Math.max(10, Math.min(window.innerWidth - 120, startPosX + dx));
-      const nextY = Math.max(10, Math.min(window.innerHeight - 80, startPosY + dy));
-      
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      rafRef.current = requestAnimationFrame(() => {
-        setPos({ x: nextX, y: nextY });
-      });
-    };
-
-    const handleMouseUp = () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      setIsInteracting(null);
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-    };
-
-    window.addEventListener('mousemove', handleMouseMove, { passive: true });
-    window.addEventListener('mouseup', handleMouseUp);
-  };
-
-  // Resizable Corner & Edges (Fluid 60fps with requestAnimationFrame and iframe pointer shields)
-  const handleMouseDownResize = (e, direction = 'both') => {
-    if (isMaximized) return;
-    e.preventDefault();
-    e.stopPropagation();
-    setIsInteracting('resize');
-
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const startW = size.width;
-    const startH = size.height;
-
-    const handleMouseMove = (moveEvent) => {
-      const dx = moveEvent.clientX - startX;
-      const dy = moveEvent.clientY - startY;
-      
-      const nextW = (direction === 'vertical') 
-        ? startW 
-        : Math.max(380, Math.min(window.innerWidth - pos.x - 20, startW + dx));
-      const nextH = (direction === 'horizontal') 
-        ? startH 
-        : Math.max(260, Math.min(window.innerHeight - pos.y - 20, startH + dy));
-
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      rafRef.current = requestAnimationFrame(() => {
-        setSize({ width: nextW, height: nextH });
-      });
-    };
-
-    const handleMouseUp = () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      setIsInteracting(null);
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-    };
-
-    window.addEventListener('mousemove', handleMouseMove, { passive: true });
-    window.addEventListener('mouseup', handleMouseUp);
-  };
-
-  if (!item) return null;
-
-  const activeUrl = blobUrl || item.url;
-  const isPdf = item.name?.toLowerCase().endsWith('.pdf') || item.type?.includes('pdf');
-  const isSvg = item.name?.toLowerCase().endsWith('.svg') || item.type?.includes('svg');
-  const isImage = isSvg || item.type?.includes('image') || /\.(png|jpe?g|webp|gif)$/i.test(item.name || '');
-  const isVideo = item.type?.includes('video') || /\.(mp4|webm|mov)$/i.test(item.name || '') || item.isVideo;
-  const isAudio = item.type?.includes('audio') || /\.(mp3|wav|ogg|m4a|weba)$/i.test(item.name || '') || item.isAudio;
-
-  return (
-    <>
-      {/* Fullscreen Transparent Shield during Drag / Resize so iframes/PDFs cannot intercept mouse events */}
-      {isInteracting && (
-        <div 
-          className={`fixed inset-0 z-[60] select-none ${
-            isInteracting === 'drag' ? 'cursor-move' : 'cursor-se-resize'
-          }`} 
-        />
-      )}
-
-      <div 
-        className={`fixed z-50 flex flex-col bg-neutral-950 border border-neutral-700/80 rounded-2xl shadow-2xl overflow-hidden backdrop-blur-xl ${
-          isMaximized ? 'inset-3 w-auto h-auto' : ''
-        }`}
-        style={!isMaximized ? { left: `${pos.x}px`, top: `${pos.y}px`, width: `${size.width}px`, height: `${size.height}px` } : {}}
-      >
-        {/* Dynamic Draggable Header */}
-        <div 
-          onMouseDown={handleMouseDownDrag}
-          className="flex items-center justify-between px-4 py-3 bg-neutral-900 border-b border-neutral-800 cursor-move select-none shrink-0"
-        >
-          <div className="flex items-center gap-2.5 min-w-0 pr-3">
-            <Move size={14} className="text-neutral-500 shrink-0" />
-            <Paperclip size={15} className="text-neutral-400 shrink-0" />
-            <span className="font-bold text-xs sm:text-sm text-white truncate max-w-xs sm:max-w-md">
-              {item.name || 'Document Studio'}
-            </span>
-            {item.size && (
-              <span className="text-[10px] bg-neutral-800 text-neutral-400 px-2 py-0.5 rounded font-mono shrink-0 hidden sm:inline">
-                {item.size}
-              </span>
-            )}
-          </div>
-
-          {/* Window Controls */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            {activeUrl && (
-              <button
-                onClick={() => window.open(activeUrl, '_blank')}
-                title="Open in Native Browser Tab"
-                className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition flex items-center gap-1 text-xs"
-              >
-                <ExternalLink size={13} />
-                <span className="hidden md:inline text-[11px]">New Tab</span>
-              </button>
-            )}
-
-            {activeUrl && (
-              <a
-                href={activeUrl}
-                download={item.name || 'download'}
-                title="Download File"
-                className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition flex items-center gap-1 text-xs"
-              >
-                <Download size={13} />
-              </a>
-            )}
-
-            <button
-              onClick={() => setIsMaximized(!isMaximized)}
-              title={isMaximized ? "Restore Window" : "Maximize Window"}
-              className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white transition"
-            >
-              {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-            </button>
-
-            <button
-              onClick={onClose}
-              title="Close Window"
-              className="p-1.5 rounded-lg bg-neutral-800 hover:bg-red-500/20 text-neutral-400 hover:text-red-400 transition"
-            >
-              <X size={14} />
-            </button>
-          </div>
-        </div>
-
-        {/* Window Content Canvas - Protected with pointer-events-none during dragging or resizing */}
-        <div className={`flex-1 bg-black p-3 overflow-hidden flex items-center justify-center relative ${
-          isInteracting ? 'pointer-events-none select-none' : ''
-        }`}>
-          {isPdf ? (
-            <object 
-              data={activeUrl} 
-              type="application/pdf" 
-              className="w-full h-full rounded-xl bg-neutral-900 border border-neutral-800"
-            >
-              <iframe 
-                src={activeUrl} 
-                title={item.name} 
-                className="w-full h-full rounded-xl border-0 bg-neutral-900" 
-              />
-              <div className="text-center p-6 text-neutral-400 text-xs">
-                <p>Previewing large PDF document.</p>
-                <a 
-                  href={activeUrl} 
-                  target="_blank" 
-                  rel="noreferrer" 
-                  className="mt-2 inline-flex items-center gap-1 text-white underline font-semibold"
-                >
-                  <ExternalLink size={12} /> Open in browser tab
-                </a>
-              </div>
-            </object>
-          ) : isImage ? (
-            <div className="w-full h-full flex items-center justify-center overflow-auto p-2">
-              <img 
-                src={activeUrl} 
-                alt={item.name} 
-                className="max-w-full max-h-full object-contain rounded-lg shadow-2xl" 
-              />
-            </div>
-          ) : isVideo ? (
-            <div className="w-full h-full flex items-center justify-center p-2">
-              <video 
-                controls 
-                src={activeUrl} 
-                className="max-w-full max-h-full rounded-xl border border-neutral-800 shadow-2xl" 
-              />
-            </div>
-          ) : isAudio ? (
-            <div className="flex flex-col items-center justify-center gap-4 p-8 text-center">
-              <Volume2 size={48} className="text-white" />
-              <h4 className="text-base font-bold text-white">{item.name || 'Audio Memo'}</h4>
-              <audio controls src={activeUrl} className="w-full max-w-md h-10" />
-            </div>
-          ) : (
-            <iframe 
-              src={activeUrl} 
-              title={item.name} 
-              className="w-full h-full rounded-xl border border-neutral-800 bg-neutral-950" 
-            />
-          )}
-        </div>
-
-        {/* Resizing Edge & Corner Handles */}
-        {!isMaximized && (
-          <>
-            {/* Right Edge Handle */}
-            <div 
-              onMouseDown={(e) => handleMouseDownResize(e, 'horizontal')}
-              className="absolute top-12 bottom-6 right-0 w-2 cursor-e-resize hover:bg-white/20 transition select-none"
-              title="Drag right to resize"
-            />
-            {/* Bottom Edge Handle */}
-            <div 
-              onMouseDown={(e) => handleMouseDownResize(e, 'vertical')}
-              className="absolute bottom-0 left-4 right-6 h-2 cursor-s-resize hover:bg-white/20 transition select-none"
-              title="Drag bottom to resize"
-            />
-            {/* Corner Handle */}
-            <div 
-              onMouseDown={(e) => handleMouseDownResize(e, 'both')}
-              className="absolute bottom-1 right-1 p-2 text-neutral-500 hover:text-white cursor-se-resize select-none transition group"
-              title="Drag corner to resize window"
-            >
-              <GripVertical size={16} className="rotate-45 group-hover:scale-110 transition-transform" />
-            </div>
-          </>
-        )}
-      </div>
-    </>
-  );
-}
-
-// Unified Vault Asset Card (Grid View)
-function VaultAssetCard({ item, onPreview, onDelete, onLinkToTask, onJumpToTask }) {
-  const isDoc = item.category === 'document';
-  const isAudio = item.category === 'audio';
-  const isImg = item.category === 'image';
-  const isVid = item.category === 'video';
-
-  return (
-    <div className="bg-black border border-neutral-800 hover:border-neutral-700 rounded-xl overflow-hidden flex flex-col justify-between transition group shadow-sm hover:shadow-md">
-      
-      {/* Media / Visual Preview Header */}
-      <div className="relative bg-neutral-950 border-b border-neutral-800/80">
-        {isImg ? (
-          <div className="h-36 overflow-hidden cursor-pointer relative" onClick={onPreview}>
-            <img src={item.url} alt={item.name} className="w-full h-full object-cover group-hover:scale-105 transition duration-300" />
-            <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center text-xs font-semibold text-white transition">
-              Preview
-            </div>
-          </div>
-        ) : isVid ? (
-          <div className="h-36 flex flex-col items-center justify-center p-3 cursor-pointer bg-neutral-900/40" onClick={onPreview}>
-            <Video size={32} className="text-neutral-400 group-hover:text-white transition mb-1" />
-            <span className="text-[11px] text-neutral-400 font-mono">Video Link / File</span>
-          </div>
-        ) : isAudio ? (
-          <div className="p-3.5 flex flex-col gap-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-[10px] uppercase font-bold tracking-wider text-neutral-400 flex items-center gap-1">
-                <Volume2 size={12} />
-                <span>Voice Memo</span>
-              </span>
-              {item.duration > 0 && (
-                <span className="text-[10px] font-mono text-neutral-400 bg-neutral-900 px-1.5 py-0.5 rounded">
-                  {item.duration}s
-                </span>
-              )}
-            </div>
-            <audio controls src={item.url} className="w-full h-8 mt-1" />
-          </div>
-        ) : (
-          <div className="h-32 flex flex-col items-center justify-center p-4 cursor-pointer bg-neutral-900/30" onClick={onPreview}>
-            <FileText size={32} className="text-neutral-400 group-hover:text-white transition mb-1" />
-            <span className="text-[11px] font-medium text-neutral-400 font-mono">{item.size || 'Document'}</span>
-          </div>
-        )}
-      </div>
-
-      {/* Card Info & Details */}
-      <div className="p-3.5 flex flex-col gap-2.5 flex-1">
-        <div className="min-w-0">
-          <div 
-            onClick={onPreview}
-            className="text-xs font-bold text-white truncate cursor-pointer hover:underline" 
-            title={item.name}
-          >
-            {item.name || 'Untitled Asset'}
-          </div>
-          <div className="text-[10px] text-neutral-500 mt-0.5 flex items-center gap-1.5">
-            <span className="capitalize">{item.category}</span>
-            {item.size && <span>• {item.size}</span>}
-          </div>
-        </div>
-
-        {/* Linked Tasks Badges */}
-        <div className="flex flex-wrap gap-1 mt-auto pt-1">
-          {item.linkedTasks && item.linkedTasks.length > 0 ? (
-            item.linkedTasks.map(t => (
-              <button
-                key={t.id}
-                onClick={() => onJumpToTask(t.id)}
-                className="text-[10px] bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white px-2 py-0.5 rounded border border-neutral-800 flex items-center gap-1 transition max-w-full truncate"
-                title={`Linked to task "${t.title}". Click to open in Workstation.`}
-              >
-                <Link size={9} className="shrink-0 text-neutral-400" />
-                <span className="truncate">{t.title}</span>
-              </button>
-            ))
-          ) : (
-            <span className="text-[10px] bg-amber-500/10 text-amber-300/90 px-2 py-0.5 rounded border border-amber-500/20 font-medium">
-              Unlinked (Vault only)
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Card Footer Actions */}
-      <div className="px-3.5 py-2.5 bg-neutral-950/60 border-t border-neutral-800/80 flex items-center justify-between text-xs">
-        <div className="flex items-center gap-1">
-          <button
-            onClick={onPreview}
-            className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition"
-            title="Preview in Floating Studio"
-          >
-            <Eye size={12} />
-          </button>
-          {item.url && (
-            <a
-              href={item.url}
-              download={item.name || 'vault-asset'}
-              className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition flex items-center"
-              title="Download file"
-            >
-              <Download size={12} />
-            </a>
-          )}
-          <button
-            onClick={onLinkToTask}
-            className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition flex items-center gap-1 text-[11px]"
-            title="Link this asset to an active task"
-          >
-            <Link size={12} />
-            <span className="hidden sm:inline">Link</span>
-          </button>
-        </div>
-
-        <ConfirmDeleteButton
-          onConfirm={onDelete}
-          title="Delete permanently from Vault"
-          confirmTitle="Click tick to confirm deletion"
-          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
-          confirmClassName="p-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white transition animate-pulse shadow-md shadow-red-950"
-          iconSize={12}
-        />
-      </div>
-
-    </div>
-  );
-}
-
-// Unified Vault Asset Row (List View)
-function VaultAssetRow({ item, onPreview, onDelete, onLinkToTask, onJumpToTask }) {
-  const isDoc = item.category === 'document';
-  const isAudio = item.category === 'audio';
-  const isImg = item.category === 'image';
-  const isVid = item.category === 'video';
-
-  return (
-    <div className="p-3 bg-black border border-neutral-800 hover:border-neutral-700 rounded-xl flex items-center justify-between gap-3 text-xs transition">
-      
-      {/* Icon & Title */}
-      <div className="flex items-center gap-3 min-w-0 flex-1">
-        <div 
-          onClick={onPreview}
-          className="w-10 h-10 rounded-lg bg-neutral-950 border border-neutral-800 flex items-center justify-center shrink-0 cursor-pointer hover:border-neutral-600 transition overflow-hidden"
-        >
-          {isImg ? (
-            <img src={item.url} alt="" className="w-full h-full object-cover" />
-          ) : isAudio ? (
-            <Volume2 size={16} className="text-neutral-400" />
-          ) : isVid ? (
-            <Video size={16} className="text-neutral-400" />
-          ) : (
-            <FileText size={16} className="text-neutral-400" />
-          )}
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <div 
-            onClick={onPreview}
-            className="font-semibold text-white truncate cursor-pointer hover:underline"
-          >
-            {item.name || 'Untitled Asset'}
-          </div>
-          <div className="text-[11px] text-neutral-500 flex items-center gap-2 mt-0.5">
-            <span className="capitalize">{item.category}</span>
-            {item.size && <span>• {item.size}</span>}
-            {item.duration > 0 && <span>• {item.duration}s</span>}
-          </div>
-        </div>
-      </div>
-
-      {/* Linked Task badge */}
-      <div className="hidden md:flex items-center gap-1 shrink-0 max-w-[200px] truncate">
-        {item.linkedTasks && item.linkedTasks.length > 0 ? (
-          item.linkedTasks.map(t => (
-            <button
-              key={t.id}
-              onClick={() => onJumpToTask(t.id)}
-              className="text-[10px] bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white px-2 py-0.5 rounded border border-neutral-800 flex items-center gap-1 transition truncate"
-            >
-              <Link size={9} />
-              <span className="truncate">{t.title}</span>
-            </button>
-          ))
-        ) : (
-          <span className="text-[10px] bg-amber-500/10 text-amber-300/90 px-2 py-0.5 rounded border border-amber-500/20 font-medium">
-            Unlinked
-          </span>
-        )}
-      </div>
-
-      {/* Row Actions */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          onClick={onPreview}
-          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition"
-          title="Preview in Studio"
-        >
-          <Eye size={13} />
-        </button>
-        {item.url && (
-          <a
-            href={item.url}
-            download={item.name || 'vault-asset'}
-            className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition"
-            title="Download file"
-          >
-            <Download size={13} />
-          </a>
-        )}
-        <button
-          onClick={onLinkToTask}
-          className="px-2 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white transition flex items-center gap-1 text-[11px]"
-          title="Link to Task"
-        >
-          <Link size={11} />
-          <span className="hidden sm:inline">Link</span>
-        </button>
-        <ConfirmDeleteButton
-          onConfirm={onDelete}
-          title="Delete from Vault"
-          confirmTitle="Click tick to confirm deletion"
-          className="p-1.5 rounded-lg bg-neutral-900 hover:bg-red-500/20 text-neutral-500 hover:text-red-400 transition"
-          confirmClassName="p-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white transition animate-pulse shadow-md shadow-red-950"
-          iconSize={13}
-        />
-      </div>
-
-    </div>
-  );
-}
+import { readFilesAsDataURLs } from './lib/media.js';
+import { ObsidianLiveEditor } from './components/ObsidianLiveEditor.jsx';
+import { ConfirmDeleteButton } from './components/ConfirmDeleteButton.jsx';
+import { FloatingStudioWindow } from './components/FloatingStudioWindow.jsx';
+import { VaultAssetCard, VaultAssetRow } from './components/VaultAssetCards.jsx';
+import { formatTimeAgo } from './lib/format.js';
+import { buildBackupBlob, downloadBlob, parseBackup, BackupError } from './lib/backup.js';
+import { startHorizontalResize } from './lib/drag.js';
+import { toast } from './lib/toast.js';
+import { Toaster } from './components/Toaster.jsx';
+import { useAudioRecorder } from './hooks/useAudioRecorder.js';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('feed'); // 'feed' | 'workstation' | 'vault'
@@ -1311,17 +100,20 @@ export default function App() {
   const [appendTaskId, setAppendTaskId] = useState('');
   const [showAppendPicker, setShowAppendPicker] = useState(false);
 
-  // Audio Recording State
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  // Audio Recording State (capture bar + workstation voice notes)
   const [audioDraft, setAudioDraft] = useState(null); // { url, duration }
-  const mediaRecorderRef = useRef(null);
-  const audioChunksRef = useRef([]);
-  const recordingTimerRef = useRef(null);
-  const recordingStartTimeRef = useRef(0);
   const canvasRef = useRef(null);
-  const audioContextRef = useRef(null);
-  const animationFrameRef = useRef(null);
+  const {
+    isRecording,
+    seconds: recordingSeconds,
+    start: startRecording,
+    stop: stopRecording,
+    cancel: cancelRecording,
+  } = useAudioRecorder({
+    canvasRef,
+    onRecorded: (url, duration) => setAudioDraft({ url, duration }),
+    onError: () => toast.error('Microphone access is required to record voice notes.'),
+  });
 
   // Directory Search and Filter state
   const [directorySearch, setDirectorySearch] = useState('');
@@ -1361,12 +153,24 @@ export default function App() {
   const [vaultViewMode, setVaultViewMode] = useState('grid'); // 'grid' | 'list'
   const [linkingAsset, setLinkingAsset] = useState(null);
   const [linkingTaskSearch, setLinkingTaskSearch] = useState('');
-  const [isVaultRecording, setIsVaultRecording] = useState(false);
-  const [vaultRecordSeconds, setVaultRecordSeconds] = useState(0);
-  const vaultMediaRecorderRef = useRef(null);
-  const vaultAudioChunksRef = useRef([]);
-  const vaultTimerRef = useRef(null);
-  const vaultRecordStartRef = useRef(0);
+  // Direct audio memo recording into Vault
+  const {
+    isRecording: isVaultRecording,
+    seconds: vaultRecordSeconds,
+    start: startVaultAudioRecord,
+    stop: stopVaultAudioRecord,
+  } = useAudioRecorder({
+    onRecorded: (url, duration) => registerAssetToVault({
+      id: 'vault-audio-' + Date.now(),
+      name: `Vault Memo ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+      url,
+      duration,
+      type: 'audio',
+      isAudio: true,
+      createdAt: Date.now()
+    }, 'Vault Direct'),
+    onError: () => toast.error('Microphone permission denied or not available.'),
+  });
   const vaultDirectUploadInputRef = useRef(null);
 
   // Hidden file inputs
@@ -1383,6 +187,8 @@ export default function App() {
   // Load tasks & vault assets on mount from IndexedDB
   useEffect(() => {
     async function loadData() {
+      // Moves legacy base64 media into the blob store and drops unused files
+      await prepareStorage();
       const data = await getAllTasksFromDB();
       setTasks(data);
       const vaultData = await getAllVaultAssetsFromDB();
@@ -1467,7 +273,7 @@ export default function App() {
       await signInWithGoogle();
     } catch (err) {
       console.error('Drive reconnect error:', err);
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
@@ -1484,8 +290,7 @@ export default function App() {
   }, [user]);
 
   // Every local save stamps `updatedAt`; sync uses it to decide which side is newer.
-  const persistTask = async (task) => {
-    const stamped = { ...task, updatedAt: Date.now() };
+  const saveTask = async (stamped) => {
     await saveTaskToDB(stamped);
     if (userRef.current) {
       syncSingleTaskUpsert(stamped, userRef.current);
@@ -1493,9 +298,61 @@ export default function App() {
     return stamped;
   };
 
+  // ── Task mutations ──
+  // Side effects (IndexedDB + cloud writes) must not run inside setState
+  // updaters: React may call updaters twice (always in StrictMode), which
+  // doubled every write. Instead, changes are computed from `tasksRef` (the
+  // latest task list, updated synchronously here), committed to state as a
+  // plain value, and saved once.
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+
+  /** Applies `mapper` to every task; saves and returns the ones it changed. */
+  const commitTasks = (mapper) => {
+    const now = Date.now();
+    const changed = [];
+    const next = tasksRef.current.map(t => {
+      const u = mapper(t);
+      if (!u || u === t) return t;
+      const stamped = { ...u, updatedAt: now };
+      changed.push(stamped);
+      return stamped;
+    });
+    if (changed.length === 0) return [];
+    tasksRef.current = next;
+    setTasks(next);
+    changed.forEach(saveTask);
+    return changed;
+  };
+
+  /** Updates one task. `update` is a patch object or `(task) => newTask`. */
+  const commitTask = (id, update) => {
+    const [changed] = commitTasks(t => {
+      if (t.id !== id) return t;
+      return typeof update === 'function' ? update(t) : { ...t, ...update };
+    });
+    return changed;
+  };
+
+  /** Inserts or replaces tasks (by id) and saves them. */
+  const upsertTasks = async (list) => {
+    const now = Date.now();
+    const stampedList = list.map(t => ({ ...t, updatedAt: now }));
+    const byId = new Map(tasksRef.current.map(t => [t.id, t]));
+    const fresh = stampedList.filter(t => !byId.has(t.id));
+    stampedList.forEach(t => byId.set(t.id, t));
+    // New tasks go first (newest-first, like before); replaced ones keep their position
+    const next = [...fresh, ...tasksRef.current.map(t => byId.get(t.id))];
+    tasksRef.current = next;
+    setTasks(next);
+    await Promise.all(stampedList.map(saveTask));
+    return stampedList;
+  };
+
   const removeTask = async (id) => {
     await deleteTaskFromDB(id);
-    setTasks(prev => prev.filter(t => t.id !== id));
+    tasksRef.current = tasksRef.current.filter(t => t.id !== id);
+    setTasks(tasksRef.current);
     if (selectedTaskId === id) setSelectedTaskId(null);
     // Queued even when signed out, so the cloud copy can't resurrect it later
     syncSingleTaskDelete(id, userRef.current);
@@ -1518,85 +375,54 @@ export default function App() {
     }
   };
 
-  // ── Backup export / import ──
-  // Format v2: { app, version, exportedAt, tasks: [...], vault: [...] }.
-  // Import also accepts the legacy v1 format (a bare array of tasks).
+  // ── Backup export / import (format + validation live in lib/backup.js) ──
   const handleExportBackup = async () => {
-    const [allTasks, allVault] = await Promise.all([getAllTasksFromDB(), getAllVaultAssetsFromDB()]);
-    const stripLocal = ({ _syncedAt, ...rest }) => rest;
-    const payload = {
-      app: 'manager',
-      version: 2,
-      exportedAt: new Date().toISOString(),
-      tasks: allTasks.map(stripLocal),
-      vault: allVault.map(stripLocal),
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `manager-backup-${new Date().toISOString().split('T')[0]}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    try {
+      const [allTasks, allVault] = await Promise.all([getAllTasksFromDB(), getAllVaultAssetsFromDB()]);
+      const blob = await buildBackupBlob(allTasks, allVault);
+      downloadBlob(blob, `manager-backup-${new Date().toISOString().split('T')[0]}.json`);
+    } catch (err) {
+      console.error('Export failed:', err);
+      toast.error('Export failed: ' + (err?.message || 'unknown error'));
+    }
   };
 
   const handleImportBackup = async (file) => {
-    let parsed;
+    let backup;
     try {
-      parsed = JSON.parse(await file.text());
-    } catch {
-      alert('Import failed: the file is not valid JSON.');
+      backup = parseBackup(await file.text());
+    } catch (err) {
+      toast.error(err instanceof BackupError ? err.message : 'Import failed: could not read the file.');
       return;
     }
-
-    const rawTasks = Array.isArray(parsed) ? parsed : parsed?.tasks;
-    const rawVault = Array.isArray(parsed) ? [] : (parsed?.vault ?? []);
-    if (!Array.isArray(rawTasks) || !Array.isArray(rawVault)) {
-      alert('Import failed: this is not a Manager backup file.');
-      return;
-    }
-
-    const isRecord = (r) =>
-      r && typeof r === 'object' && !Array.isArray(r) &&
-      ((typeof r.id === 'string' && r.id.length > 0) || typeof r.id === 'number');
-    const validTasks = rawTasks.filter(isRecord);
-    const validVault = rawVault.filter(isRecord);
-    const skipped = (rawTasks.length - validTasks.length) + (rawVault.length - validVault.length);
-
-    if (validTasks.length === 0 && validVault.length === 0) {
-      alert('Import failed: no valid tasks or vault items found in this file.');
-      return;
-    }
+    const { tasks: validTasks, vault: validVault, skipped } = backup;
 
     cancelPendingDeletes({
       taskIds: validTasks.map(t => t.id),
       vaultIds: validVault.map(v => v.id),
     });
 
-    // persistTask stamps updatedAt = now, so restored data wins over older cloud copies
-    const savedTasks = [];
-    for (const { _syncedAt, ...task } of validTasks) {
-      savedTasks.push(await persistTask(task));
-    }
+    // upsertTasks stamps updatedAt = now, so restored data wins over older cloud copies
+    const savedTasks = await upsertTasks(validTasks);
 
     const savedVault = [];
-    for (const { _syncedAt, ...asset } of validVault) {
+    for (const asset of validVault) {
       const stamped = { ...asset, updatedAt: Date.now() };
       await saveVaultAssetToDB(stamped);
       savedVault.push(stamped);
       if (userRef.current) syncSingleVaultUpsert(stamped, userRef.current);
     }
 
-    // Merge into existing state instead of replacing it
-    const mergeById = (prev, incoming) => {
-      const map = new Map(prev.map(item => [item.id, item]));
-      incoming.forEach(item => map.set(item.id, item));
-      return [...map.values()];
-    };
-    setTasks(prev => mergeById(prev, savedTasks));
-    if (savedVault.length) setVaultAssets(prev => mergeById(prev, savedVault));
+    // Merge into existing vault state instead of replacing it (tasks merged by upsertTasks)
+    if (savedVault.length) {
+      setVaultAssets(prev => {
+        const map = new Map(prev.map(item => [item.id, item]));
+        savedVault.forEach(item => map.set(item.id, item));
+        return [...map.values()];
+      });
+    }
 
-    alert(
+    toast.success(
       `Imported ${savedTasks.length} task(s)` +
       (savedVault.length ? ` and ${savedVault.length} vault item(s)` : '') +
       (skipped ? `. Skipped ${skipped} invalid entr${skipped === 1 ? 'y' : 'ies'}.` : '.')
@@ -1783,7 +609,7 @@ export default function App() {
 
   // Link any Vault asset to an active task
   const handleLinkAssetToTask = (asset, targetTaskId) => {
-    const targetTask = tasks.find(t => t.id === targetTaskId);
+    const targetTask = tasksRef.current.find(t => t.id === targetTaskId);
     if (!targetTask) return;
 
     let updated = { ...targetTask, lastInteractedAt: Date.now() };
@@ -1821,8 +647,7 @@ export default function App() {
       updated.documents = [...curDocs, { id: asset.id || ('doc-' + Date.now()), name: asset.name, url: asset.url, size: asset.size, type: asset.type }];
     }
 
-    persistTask(updated);
-    setTasks(prev => prev.map(t => t.id === targetTaskId ? updated : t));
+    commitTask(targetTaskId, () => updated);
     setLinkingAsset(null);
   };
 
@@ -1838,62 +663,6 @@ export default function App() {
     const parsedFiles = await readFilesAsDataURLs(fileList);
     for (const file of parsedFiles) {
       await registerAssetToVault(file, 'Vault Direct');
-    }
-  };
-
-  // Direct audio memo recording into Vault
-  const startVaultAudioRecord = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
-      vaultMediaRecorderRef.current = mediaRecorder;
-      vaultAudioChunksRef.current = [];
-
-      mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) vaultAudioChunksRef.current.push(e.data);
-      };
-
-      mediaRecorder.onstop = () => {
-        const audioBlob = new Blob(vaultAudioChunksRef.current, { type: 'audio/webm' });
-        // Measured from a ref: `vaultRecordSeconds` here would be the stale value (0)
-        // captured when recording started.
-        const elapsed = Math.max(1, Math.round((Date.now() - vaultRecordStartRef.current) / 1000));
-        const reader = new FileReader();
-        reader.onloadend = async () => {
-          const base64Url = reader.result;
-          const newVaultAudio = {
-            id: 'vault-audio-' + Date.now(),
-            name: `Vault Memo ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-            url: base64Url,
-            duration: elapsed,
-            type: 'audio',
-            isAudio: true,
-            createdAt: Date.now()
-          };
-          await registerAssetToVault(newVaultAudio, 'Vault Direct');
-        };
-        reader.readAsDataURL(audioBlob);
-        stream.getTracks().forEach(track => track.stop());
-      };
-
-      mediaRecorder.start();
-      vaultRecordStartRef.current = Date.now();
-      setIsVaultRecording(true);
-      setVaultRecordSeconds(0);
-      vaultTimerRef.current = setInterval(() => {
-        setVaultRecordSeconds(sec => sec + 1);
-      }, 1000);
-    } catch (err) {
-      console.error("Microphone access error in Vault:", err);
-      alert("Microphone permission denied or not available.");
-    }
-  };
-
-  const stopVaultAudioRecord = () => {
-    if (vaultMediaRecorderRef.current && isVaultRecording) {
-      vaultMediaRecorderRef.current.stop();
-      setIsVaultRecording(false);
-      clearInterval(vaultTimerRef.current);
     }
   };
 
@@ -1927,7 +696,7 @@ export default function App() {
       setVaultAssets(prev => prev.filter(v => v.url !== targetUrl));
     }
     // Remove reference from all tasks
-    setTasks(prev => prev.map(t => {
+    commitTasks(t => {
       let changed = false;
       let updatedTask = { ...t };
       
@@ -1958,42 +727,18 @@ export default function App() {
         if (t.videoLink === targetUrl) updatedTask.videoLink = '';
       }
 
-      if (changed) persistTask(updatedTask);
-      return updatedTask;
-    }));
+      return changed ? updatedTask : t;
+    });
   };
 
-  const handleSidebarResizeStart = (e) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startWidth = workstationSidebarWidth;
-    const handleMouseMove = (moveEvent) => {
-      const newWidth = Math.max(200, Math.min(520, startWidth + (moveEvent.clientX - startX)));
-      setWorkstationSidebarWidth(newWidth);
-    };
-    const handleMouseUp = () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-    };
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
-  };
+  const handleSidebarResizeStart = (e) => startHorizontalResize(e, {
+    startValue: workstationSidebarWidth, min: 200, max: 520, direction: 1, onChange: setWorkstationSidebarWidth,
+  });
 
-  const handleFeedDirectoryResizeStart = (e) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startWidth = feedDirectoryWidth;
-    const handleMouseMove = (moveEvent) => {
-      const newWidth = Math.max(280, Math.min(650, startWidth + (startX - moveEvent.clientX)));
-      setFeedDirectoryWidth(newWidth);
-    };
-    const handleMouseUp = () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-    };
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
-  };
+  // Directory panel sits on the right, so dragging left makes it wider
+  const handleFeedDirectoryResizeStart = (e) => startHorizontalResize(e, {
+    startValue: feedDirectoryWidth, min: 280, max: 650, direction: -1, onChange: setFeedDirectoryWidth,
+  });
 
   // Close settings on outside click
   useEffect(() => {
@@ -2032,120 +777,6 @@ export default function App() {
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
   }, []);
-
-  // Live Audio Visualizer
-  const startAudioVisualizer = (stream) => {
-    try {
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      audioContextRef.current = audioCtx;
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 64;
-      const source = audioCtx.createMediaStreamSource(stream);
-      source.connect(analyser);
-
-      const bufferLength = analyser.frequencyBinCount;
-      const dataArray = new Uint8Array(bufferLength);
-
-      const draw = () => {
-        if (!canvasRef.current) return;
-        const canvas = canvasRef.current;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-
-        animationFrameRef.current = requestAnimationFrame(draw);
-        analyser.getByteFrequencyData(dataArray);
-
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        const barWidth = (canvas.width / 16) - 2;
-        let x = 1;
-
-        for (let i = 0; i < 16; i++) {
-          const val = dataArray[i * 2] || 0;
-          const barHeight = Math.max(3, (val / 255) * canvas.height);
-          
-          ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.roundRect(x, canvas.height - barHeight, barWidth, barHeight, 2);
-          ctx.fill();
-
-          x += barWidth + 3;
-        }
-      };
-
-      draw();
-    } catch (e) {
-      console.error('Audio visualizer failed', e);
-    }
-  };
-
-  // Audio recording handlers
-  const startRecording = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      audioChunksRef.current = [];
-      const mediaRecorder = new MediaRecorder(stream);
-      mediaRecorderRef.current = mediaRecorder;
-
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
-      };
-
-      mediaRecorder.onstop = () => {
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        const elapsed = Math.max(1, Math.round((Date.now() - recordingStartTimeRef.current) / 1000));
-        
-        // Convert blob to base64 DataURL so it persists reliably
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          setAudioDraft({
-            url: reader.result,
-            duration: elapsed
-          });
-        };
-        reader.readAsDataURL(audioBlob);
-
-        stream.getTracks().forEach(track => track.stop());
-        if (audioContextRef.current) {
-          audioContextRef.current.close();
-        }
-        if (animationFrameRef.current) {
-          cancelAnimationFrame(animationFrameRef.current);
-        }
-      };
-
-      mediaRecorder.start();
-      setIsRecording(true);
-      recordingStartTimeRef.current = Date.now();
-      setRecordingSeconds(0);
-      recordingTimerRef.current = setInterval(() => {
-        setRecordingSeconds(prev => prev + 1);
-      }, 1000);
-
-      startAudioVisualizer(stream);
-    } catch (err) {
-      alert('Microphone access is required to record voice notes.');
-      console.error(err);
-    }
-  };
-
-  const stopRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
-      clearInterval(recordingTimerRef.current);
-    }
-  };
-
-  const cancelRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
-      clearInterval(recordingTimerRef.current);
-      setAudioDraft(null);
-    }
-  };
 
   // Image Upload handler (supports Ctrl+LMB multiple files)
   const handleImageUpload = async (e) => {
@@ -2217,8 +848,7 @@ export default function App() {
           audioUrl: appendedAudios[0]?.url || null,
           audioDuration: appendedAudios[0]?.duration || 0
         };
-        await persistTask(updated);
-        setTasks(prev => prev.map(t => t.id === appendTaskId ? updated : t));
+        commitTask(appendTaskId, () => updated);
 
         // Register to Vault
         for (const doc of docsDraft) await registerAssetToVault(doc, target.title);
@@ -2258,8 +888,7 @@ export default function App() {
       tags: extractTags(inputText + ' ' + descriptionText)
     };
 
-    await persistTask(newTask);
-    setTasks(prev => [newTask, ...prev]);
+    await upsertTasks([newTask]);
 
     // Register to Vault
     for (const doc of docsDraft) await registerAssetToVault(doc, newTask.title);
@@ -2289,59 +918,36 @@ export default function App() {
   };
 
   // Downvote / Demote Task
-  const handleDownvote = async (taskId) => {
-    const updatedTasks = tasks.map(t => {
-      if (t.id === taskId) {
-        const updated = {
-          ...t,
-          downvotes: (t.downvotes || 0) + 1,
-          lastInteractedAt: Date.now()
-        };
-        persistTask(updated);
-        return updated;
-      }
-      return t;
-    });
-    setTasks(updatedTasks);
+  const handleDownvote = (taskId) => {
+    commitTask(taskId, t => ({
+      ...t,
+      downvotes: (t.downvotes || 0) + 1,
+      lastInteractedAt: Date.now()
+    }));
   };
 
   // Toggle Complete Task
-  const handleToggleComplete = async (taskId) => {
-    const updatedTasks = tasks.map(t => {
-      if (t.id === taskId) {
-        const isDone = !t.completed;
-        const updated = {
-          ...t,
-          completed: isDone,
-          completedAt: isDone ? Date.now() : null,
-          lastInteractedAt: Date.now()
-        };
-        persistTask(updated);
-        return updated;
-      }
-      return t;
+  const handleToggleComplete = (taskId) => {
+    commitTask(taskId, t => {
+      const isDone = !t.completed;
+      return {
+        ...t,
+        completed: isDone,
+        completedAt: isDone ? Date.now() : null,
+        lastInteractedAt: Date.now()
+      };
     });
-    setTasks(updatedTasks);
   };
 
   // Toggle Subtask Checkbox
-  const handleToggleSubtask = async (taskId, subtaskId) => {
-    const updatedTasks = tasks.map(t => {
-      if (t.id === taskId) {
-        const updatedSubtasks = t.subtasks.map(s => 
-          s.id === subtaskId ? { ...s, done: !s.done } : s
-        );
-        const updated = {
-          ...t,
-          subtasks: updatedSubtasks,
-          lastInteractedAt: Date.now()
-        };
-        persistTask(updated);
-        return updated;
-      }
-      return t;
-    });
-    setTasks(updatedTasks);
+  const handleToggleSubtask = (taskId, subtaskId) => {
+    commitTask(taskId, t => ({
+      ...t,
+      subtasks: (t.subtasks || []).map(s =>
+        s.id === subtaskId ? { ...s, done: !s.done } : s
+      ),
+      lastInteractedAt: Date.now()
+    }));
   };
 
   // Audio Playback
@@ -2375,14 +981,28 @@ export default function App() {
     return tasks.filter(t => !t.completed);
   }, [tasks]);
 
+  // Time decay depends on "now", so re-score periodically and whenever the tab
+  // becomes visible again — otherwise the feed order freezes while the app stays open.
+  const [scoringNow, setScoringNow] = useState(() => Date.now());
+  useEffect(() => {
+    const refresh = () => setScoringNow(Date.now());
+    const interval = setInterval(refresh, 5 * 60 * 1000);
+    const onVisible = () => { if (document.visibilityState === 'visible') refresh(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
   const scoredActiveTasks = useMemo(() => {
     return activeTasks
       .map(t => ({
         ...t,
-        _score: calculateRelevanceScore(t)
+        _score: calculateRelevanceScore(t, scoringNow)
       }))
       .sort((a, b) => b._score - a._score);
-  }, [activeTasks]);
+  }, [activeTasks, scoringNow]);
 
   // Feed count: Minimum 3 (if available) and Maximum 5 tasks displayed
   const displayLimit = useMemo(() => {
@@ -2607,7 +1227,7 @@ export default function App() {
                       await signInWithGoogle();
                     } catch (err) {
                       console.error('Sign in error:', err);
-                      alert(err.message);
+                      toast.error(err.message);
                     }
                   } else {
                     setIsConfigModalOpen(true);
@@ -3462,14 +2082,14 @@ export default function App() {
                   const progressPct = totalSubtasks > 0 ? Math.round((completedSubtasks / totalSubtasks) * 100) : 0;
 
                   // Update task helper
+                  // Patches the latest copy of the task (not the render-time `current`),
+                  // so two updates in one handler don't overwrite each other.
                   const updateCurrentTask = (patch) => {
-                    const updated = {
-                      ...current,
+                    commitTask(current.id, t => ({
+                      ...t,
                       ...patch,
                       lastInteractedAt: Date.now()
-                    };
-                    persistTask(updated);
-                    setTasks(prev => prev.map(t => t.id === current.id ? updated : t));
+                    }));
                   };
 
                   // Update phases helper: keeps phases & subtasks perfectly in sync with zero ghost steps
@@ -3872,16 +2492,15 @@ export default function App() {
                                                   audioDuration: updated[0]?.duration || 0
                                                 });
                                                 const aId = audio.id;
-                                                setTasks(prev => prev.map(t => {
-                                                  if (t.id === current.id) return { ...t, audios: updated, audioUrl: updated[0]?.url || null };
+                                                // Current task was already updated above; strip from all others
+                                                commitTasks(t => {
+                                                  if (t.id === current.id) return t;
                                                   const filtered = (t.audios || []).filter(a => a.id !== aId && a.url !== audio.url);
                                                   if (filtered.length !== (t.audios || []).length) {
-                                                    const up = { ...t, audios: filtered, audioUrl: filtered[0]?.url || null };
-                                                    persistTask(up);
-                                                    return up;
+                                                    return { ...t, audios: filtered, audioUrl: filtered[0]?.url || null, audioDuration: filtered[0]?.duration || 0 };
                                                   }
                                                   return t;
-                                                }));
+                                                });
                                                 if (aId) {
                                                   await deleteVaultAssetFromDB(aId);
                                                   setVaultAssets(prev => prev.filter(v => v.id !== aId));
@@ -3972,16 +2591,12 @@ export default function App() {
                                               const updatedDocs = current.documents.filter((_, dIdx) => dIdx !== idx);
                                               updateCurrentTask({ documents: updatedDocs });
                                               const docId = doc.id;
-                                              setTasks(prev => prev.map(t => {
-                                                if (t.id === current.id) return { ...t, documents: updatedDocs };
+                                              // Current task was already updated above; strip from all others
+                                              commitTasks(t => {
+                                                if (t.id === current.id) return t;
                                                 const filtered = (t.documents || []).filter(d => (docId ? d.id !== docId : d.name !== doc.name));
-                                                if (filtered.length !== (t.documents || []).length) {
-                                                  const up = { ...t, documents: filtered };
-                                                  persistTask(up);
-                                                  return up;
-                                                }
-                                                return t;
-                                              }));
+                                                return filtered.length !== (t.documents || []).length ? { ...t, documents: filtered } : t;
+                                              });
                                               if (docId) {
                                                 await deleteVaultAssetFromDB(docId);
                                                 setVaultAssets(prev => prev.filter(v => v.id !== docId));
@@ -4070,16 +2685,12 @@ export default function App() {
                                               const updatedImages = current.images.filter((_, iIdx) => iIdx !== idx);
                                               updateCurrentTask({ images: updatedImages });
                                               const imgId = img.id;
-                                              setTasks(prev => prev.map(t => {
-                                                if (t.id === current.id) return { ...t, images: updatedImages };
+                                              // Current task was already updated above; strip from all others
+                                              commitTasks(t => {
+                                                if (t.id === current.id) return t;
                                                 const filtered = (t.images || []).filter(item => (imgId ? item.id !== imgId : item.url !== img.url));
-                                                if (filtered.length !== (t.images || []).length) {
-                                                  const up = { ...t, images: filtered };
-                                                  persistTask(up);
-                                                  return up;
-                                                }
-                                                return t;
-                                              }));
+                                                return filtered.length !== (t.images || []).length ? { ...t, images: filtered } : t;
+                                              });
                                               if (imgId) {
                                                 await deleteVaultAssetFromDB(imgId);
                                                 setVaultAssets(prev => prev.filter(v => v.id !== imgId));
@@ -4530,13 +3141,11 @@ export default function App() {
                       key={doc.id || idx}
                       onClick={() => {
                         if (selectedTaskId) {
-                          const current = tasks.find(t => t.id === selectedTaskId);
-                          if (current) {
-                            const updatedDocs = [...(current.documents || []), doc];
-                            const updated = { ...current, documents: updatedDocs, lastInteractedAt: Date.now() };
-                            persistTask(updated);
-                            setTasks(prev => prev.map(t => t.id === current.id ? updated : t));
-                          }
+                          commitTask(selectedTaskId, t => ({
+                            ...t,
+                            documents: [...(t.documents || []), doc],
+                            lastInteractedAt: Date.now()
+                          }));
                         }
                         setIsVaultPickerOpen(false);
                       }}
@@ -4566,13 +3175,11 @@ export default function App() {
                       key={img.id || idx}
                       onClick={() => {
                         if (selectedTaskId) {
-                          const current = tasks.find(t => t.id === selectedTaskId);
-                          if (current) {
-                            const updatedImgs = [...(current.images || []), img];
-                            const updated = { ...current, images: updatedImgs, lastInteractedAt: Date.now() };
-                            persistTask(updated);
-                            setTasks(prev => prev.map(t => t.id === current.id ? updated : t));
-                          }
+                          commitTask(selectedTaskId, t => ({
+                            ...t,
+                            images: [...(t.images || []), img],
+                            lastInteractedAt: Date.now()
+                          }));
                         }
                         setIsVaultPickerOpen(false);
                       }}
@@ -4600,7 +3207,7 @@ export default function App() {
                       key={aud.id || idx}
                       onClick={() => {
                         if (selectedTaskId) {
-                          const current = tasks.find(t => t.id === selectedTaskId);
+                          const current = tasksRef.current.find(t => t.id === selectedTaskId);
                           if (current) {
                             const curAudios = (current.audios && current.audios.length > 0)
                               ? current.audios
@@ -4622,8 +3229,7 @@ export default function App() {
                               audioDuration: updatedAudios[0]?.duration || 0,
                               lastInteractedAt: Date.now() 
                             };
-                            persistTask(updated);
-                            setTasks(prev => prev.map(item => item.id === current.id ? updated : item));
+                            commitTask(current.id, () => updated);
                           }
                         }
                         setIsVaultPickerOpen(false);
@@ -4797,17 +3403,7 @@ export default function App() {
         </div>
       )}
 
+      <Toaster />
     </div>
   );
-}
-
-function formatTimeAgo(timestamp) {
-  if (!timestamp) return 'Just now';
-  const diffMinutes = Math.floor((Date.now() - timestamp) / 60000);
-  if (diffMinutes < 1) return 'Just now';
-  if (diffMinutes < 60) return `${diffMinutes}m ago`;
-  const diffHours = Math.floor(diffMinutes / 60);
-  if (diffHours < 24) return `${diffHours}h ago`;
-  const diffDays = Math.floor(diffHours / 24);
-  return `${diffDays}d ago`;
 }

@@ -1,7 +1,17 @@
 // Mathematical ranking formula for Task Feed
 // Completely offline, deterministic, zero-cost relevance scoring.
 
-export function calculateRelevanceScore(task) {
+// Each downvote multiplies the score by this factor (1 → 30%, 2 → 9%, 3 → 2.7%).
+// Multiplicative so scores never go negative and time decay keeps working
+// (with a flat −15 penalty a downvoted task's negative score *rose* toward 0
+// as it aged, and one downvote erased all other signals).
+const DOWNVOTE_FACTOR = 0.3;
+
+/**
+ * @param {object} task
+ * @param {number} [now=Date.now()] - pass a shared timestamp so a whole feed is scored consistently
+ */
+export function calculateRelevanceScore(task, now = Date.now()) {
   let score = 10.0; // Base score
 
   // 1. Cognitive State Flags (from Layer 2 Workstation)
@@ -11,11 +21,6 @@ export function calculateRelevanceScore(task) {
   }
   if (task.state === 'milestone') {
     score += 5.0; // Milestones get extra prominence
-  }
-
-  // 2. Downvotes: Direct, powerful impact
-  if (task.downvotes && task.downvotes > 0) {
-    score -= task.downvotes * 15.0;
   }
 
   // 3. Information Weight (W) - Richness signals importance
@@ -43,14 +48,17 @@ export function calculateRelevanceScore(task) {
   }
 
   // 5. Time Decay (T) - Cooling curve over days
-  const now = Date.now();
   const lastActive = task.lastInteractedAt || task.createdAt || now;
   const deltaHours = Math.max(0, (now - lastActive) / (1000 * 60 * 60));
-  
+
   // Power-law cooling curve
   const timeDecay = 1.0 / Math.pow(1.0 + (deltaHours / 48.0), 0.7);
 
-  return score * timeDecay;
+  // 6. Downvotes: strong multiplicative demotion
+  const downvotes = Math.max(0, task.downvotes || 0);
+  const downvotePenalty = Math.pow(DOWNVOTE_FACTOR, downvotes);
+
+  return score * timeDecay * downvotePenalty;
 }
 
 // Fixed display rules:

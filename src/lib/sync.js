@@ -8,10 +8,11 @@ import {
   uploadToDriveAppData,
   downloadFromDriveAppData,
   deleteFromDriveAppData,
-  blobToDataUrl,
   DriveAuthError,
 } from './googleDrive.js';
 import {
+  getBlobForUrl,
+  storeBlob,
   getAllTasksFromDB,
   getTaskFromDB,
   saveTaskToDB,
@@ -46,6 +47,11 @@ function rowTimestamp(row) {
   return row?.updated_at ? new Date(row.updated_at).getTime() : 0;
 }
 
+/** data: (legacy/in-flight) and blob: (IndexedDB-backed) URLs only exist on this device. */
+function isLocalMediaUrl(url) {
+  return typeof url === 'string' && (url.startsWith('data:') || url.startsWith('blob:'));
+}
+
 function stripLocalOnly(obj) {
   const clean = { ...obj };
   LOCAL_ONLY_KEYS.forEach(k => delete clean[k]);
@@ -61,8 +67,8 @@ function sanitizeTaskForCloud(task) {
   const stripAsset = (asset) => {
     if (!asset) return asset;
     const { url, ...rest } = asset;
-    // If it's a data URL, we don't store megabytes of base64 in Supabase JSON
-    if (typeof url === 'string' && url.startsWith('data:')) {
+    // Local media never goes into Supabase JSON (it lives in IndexedDB / Drive)
+    if (isLocalMediaUrl(url)) {
       return { ...rest, hasLocalBlob: true };
     }
     return asset;
@@ -71,9 +77,13 @@ function sanitizeTaskForCloud(task) {
   HEAVY_ASSET_KEYS.forEach(key => {
     if (Array.isArray(clean[key])) clean[key] = clean[key].map(stripAsset);
   });
-  if (typeof clean.audioUrl === 'string' && clean.audioUrl.startsWith('data:')) {
+  if (isLocalMediaUrl(clean.audioUrl)) {
     clean.audioUrl = '';
     clean.hasLocalAudio = true;
+  }
+  if (isLocalMediaUrl(clean.videoLink)) {
+    clean.videoLink = '';
+    clean.hasLocalVideoLink = true;
   }
 
   return clean;
@@ -105,6 +115,10 @@ function reattachLocalBlobs(incoming, local) {
   if (!merged.audioUrl && merged.hasLocalAudio && local.audioUrl) {
     merged.audioUrl = local.audioUrl;
     delete merged.hasLocalAudio;
+  }
+  if (!merged.videoLink && merged.hasLocalVideoLink && local.videoLink) {
+    merged.videoLink = local.videoLink;
+    delete merged.hasLocalVideoLink;
   }
 
   return merged;
@@ -421,7 +435,7 @@ export async function syncAllData(user) {
           if (!merged.url && cloudRow.drive_file_id && providerToken) {
             try {
               const blob = await downloadFromDriveAppData(cloudRow.drive_file_id, providerToken);
-              merged.url = await blobToDataUrl(blob);
+              merged.url = await storeBlob(blob);
             } catch (err) {
               handleDriveError(err);
               if (err instanceof DriveAuthError) providerToken = null;
@@ -449,10 +463,10 @@ export async function syncAllData(user) {
         let driveFileId = local.driveFileId;
         let uploadedNow = false;
 
-        if (!driveFileId && local.url && local.url.startsWith('data:') && providerToken) {
+        if (!driveFileId && isLocalMediaUrl(local.url) && providerToken) {
           try {
             const uploaded = await uploadToDriveAppData({
-              content: local.url,
+              content: await getBlobForUrl(local.url),
               name: local.name || `asset-${local.id}`,
               mimeType: local.type,
               providerToken,
@@ -605,10 +619,10 @@ export async function syncSingleVaultUpsert(asset, user) {
     let driveFileId = asset.driveFileId;
     const providerToken = await getGoogleProviderToken();
 
-    if (!driveFileId && asset.url && asset.url.startsWith('data:') && providerToken) {
+    if (!driveFileId && isLocalMediaUrl(asset.url) && providerToken) {
       try {
         const uploaded = await uploadToDriveAppData({
-          content: asset.url,
+          content: await getBlobForUrl(asset.url),
           name: asset.name || `asset-${asset.id}`,
           mimeType: asset.type,
           providerToken,
