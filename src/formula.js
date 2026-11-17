@@ -1,6 +1,8 @@
 // Mathematical ranking formula for Task Feed
 // Completely offline, deterministic, zero-cost relevance scoring.
 
+import { getAllSteps, isTaskWaiting, TASK_STATES } from './lib/taskModel.js';
+
 // Each downvote multiplies the score by this factor (1 → 30%, 2 → 9%, 3 → 2.7%).
 // Multiplicative so scores never go negative and time decay keeps working
 // (with a flat −15 penalty a downvoted task's negative score *rose* toward 0
@@ -15,11 +17,11 @@ export function calculateRelevanceScore(task, now = Date.now()) {
   let score = 10.0; // Base score
 
   // 1. Cognitive State Flags (from Layer 2 Workstation)
-  // Blocked / Waiting tasks are heavily suppressed from daily focus
-  if (task.state === 'blocked') {
-    return 0.1; // Drops off the daily focus feed completely
+  // Waiting tasks are suppressed until their resume date (if any) passes
+  if (isTaskWaiting(task, now)) {
+    return 0.1;
   }
-  if (task.state === 'milestone') {
+  if (task.state === TASK_STATES.milestone) {
     score += 5.0; // Milestones get extra prominence
   }
 
@@ -28,11 +30,9 @@ export function calculateRelevanceScore(task, now = Date.now()) {
   if (task.documents && task.documents.length > 0) score += 6.0;
   if (task.images && task.images.length > 0) score += 5.0;
   if (task.videoLink) score += 5.0;
-  
-  // Calculate subtasks from either phases or flat subtasks (single source of truth)
-  const allSubtasks = (task.phases && task.phases.length > 0)
-    ? task.phases.flatMap(p => p.subtasks || [])
-    : (task.subtasks || []);
+
+  // Steps come from phases when present (single source of truth)
+  const allSubtasks = getAllSteps(task);
   const totalSubtasks = allSubtasks.length;
   const completedSubtasks = allSubtasks.filter(s => s.done).length;
 
@@ -47,8 +47,9 @@ export function calculateRelevanceScore(task, now = Date.now()) {
     score += Math.min(4.0, task.description.trim().length / 40);
   }
 
-  // 5. Time Decay (T) - Cooling curve over days
-  const lastActive = task.lastInteractedAt || task.createdAt || now;
+  // 5. Time Decay (T) - Cooling curve over days.
+  // A waiting task that has just resumed counts as fresh from its resume date.
+  const lastActive = Math.max(task.lastInteractedAt || task.createdAt || now, task.resumeAt && task.resumeAt <= now ? task.resumeAt : 0);
   const deltaHours = Math.max(0, (now - lastActive) / (1000 * 60 * 60));
 
   // Power-law cooling curve

@@ -8,22 +8,25 @@ const STYLES = {
   info: { icon: Info, className: 'border-neutral-700 text-neutral-200' },
 };
 
-/** Renders notifications from lib/toast.js in the bottom-right corner. */
+/** Renders notifications from lib/toast.js (above the mobile tab bar on phones). */
 export function Toaster() {
   const [items, setItems] = useState([]);
 
-  useEffect(() => subscribeToToasts(item => {
-    setItems(prev => [...prev.slice(-3), item]); // keep at most 4 on screen
-    if (item.duration > 0) {
-      setTimeout(() => setItems(prev => prev.filter(t => t.id !== item.id)), item.duration);
-    }
-  }), []);
-
   const dismiss = (id) => setItems(prev => prev.filter(t => t.id !== id));
+
+  useEffect(() => subscribeToToasts(event => {
+    if (event.kind === 'dismiss') {
+      dismiss(event.id);
+      return;
+    }
+    const { item } = event;
+    setItems(prev => [...prev.slice(-3), item]); // keep at most 4 on screen
+    if (item.duration > 0) setTimeout(() => dismiss(item.id), item.duration);
+  }), []);
 
   return (
     <div
-      className="fixed bottom-4 right-4 left-4 sm:left-auto z-[200] flex flex-col items-stretch sm:items-end gap-2 pointer-events-none"
+      className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] md:bottom-4 right-4 left-4 sm:left-auto z-[200] flex flex-col items-stretch sm:items-end gap-2 pointer-events-none"
       role="status"
       aria-live="polite"
     >
@@ -32,13 +35,24 @@ export function Toaster() {
         return (
           <div
             key={item.id}
-            className={`pointer-events-auto flex items-start gap-2.5 sm:max-w-sm px-3.5 py-2.5 rounded-xl bg-neutral-950/95 backdrop-blur border shadow-2xl text-xs ${className}`}
+            className={`toast-in pointer-events-auto flex items-center gap-2.5 sm:max-w-sm pl-3.5 pr-2 py-2 rounded-xl bg-neutral-950/95 backdrop-blur border shadow-2xl text-xs ${className}`}
           >
-            <Icon size={15} className="shrink-0 mt-px" />
-            <span className="flex-1 leading-relaxed text-neutral-200">{item.message}</span>
+            <Icon size={15} className="shrink-0" />
+            <span className="flex-1 leading-relaxed text-neutral-200 py-0.5">{item.message}</span>
+            {item.action && (
+              <button
+                onClick={() => {
+                  dismiss(item.id);
+                  item.action.onClick();
+                }}
+                className="shrink-0 px-2.5 py-1.5 rounded-lg bg-white text-black font-semibold hover:bg-neutral-200 transition"
+              >
+                {item.action.label}
+              </button>
+            )}
             <button
               onClick={() => dismiss(item.id)}
-              className="shrink-0 text-neutral-500 hover:text-white transition"
+              className="shrink-0 p-1.5 text-neutral-500 hover:text-white transition"
               title="Dismiss"
             >
               <X size={13} />

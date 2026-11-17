@@ -46,6 +46,14 @@ class ErrorBoundary extends React.Component {
   }
 }
 
+// Offline support / installability. Only in production builds, so the dev
+// server's hot reload is never served from a stale cache.
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(err => console.warn('Service worker registration failed:', err));
+  });
+}
+
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <ErrorBoundary>

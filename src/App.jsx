@@ -33,7 +33,15 @@ import {
   Cloud,
   CloudOff,
   RefreshCw,
-  LogOut
+  LogOut,
+  Pin,
+  PinOff,
+  Hourglass,
+  Target,
+  Circle,
+  GitMerge,
+  ChevronLeft,
+  ListTodo
 } from 'lucide-react';
 import { 
   getAllTasksFromDB, 
@@ -43,7 +51,8 @@ import {
   getAllVaultAssetsFromDB,
   saveVaultAssetToDB,
   deleteVaultAssetFromDB,
-  prepareStorage
+  prepareStorage,
+  getBlobForUrl
 } from './db.js';
 import { calculateRelevanceScore, calculateTopFocusCount } from './formula.js';
 import { 
@@ -73,9 +82,24 @@ import { VaultAssetCard, VaultAssetRow } from './components/VaultAssetCards.jsx'
 import { formatTimeAgo } from './lib/format.js';
 import { buildBackupBlob, downloadBlob, parseBackup, BackupError } from './lib/backup.js';
 import { startHorizontalResize } from './lib/drag.js';
-import { toast } from './lib/toast.js';
+import { toast, dismissToast } from './lib/toast.js';
 import { Toaster } from './components/Toaster.jsx';
 import { useAudioRecorder } from './hooks/useAudioRecorder.js';
+import {
+  getTaskPhases,
+  withPhases,
+  toggleStep,
+  getFeedSteps,
+  isTaskWaiting,
+  isPinned,
+  TASK_STATES,
+  getTaskMedia,
+  stripTaskMedia,
+  mergeTasks,
+} from './lib/taskModel.js';
+
+// Completing a task with at least this much local media offers to remove it
+const MEDIA_CLEANUP_MIN_BYTES = 2 * 1024 * 1024;
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('feed'); // 'feed' | 'workstation' | 'vault'
@@ -349,13 +373,26 @@ export default function App() {
     return stampedList;
   };
 
-  const removeTask = async (id) => {
+  /** Brings back a deleted task (Undo). Its attachments were never removed from the Vault. */
+  const restoreTask = async (snapshot) => {
+    cancelPendingDeletes({ taskIds: [snapshot.id] });
+    await upsertTasks([snapshot]);
+  };
+
+  const removeTask = async (id, { silent = false } = {}) => {
+    const snapshot = tasksRef.current.find(t => t.id === id);
     await deleteTaskFromDB(id);
     tasksRef.current = tasksRef.current.filter(t => t.id !== id);
     setTasks(tasksRef.current);
     if (selectedTaskId === id) setSelectedTaskId(null);
     // Queued even when signed out, so the cloud copy can't resurrect it later
     syncSingleTaskDelete(id, userRef.current);
+    if (snapshot && !silent) {
+      toast.info(`Deleted "${snapshot.title || 'task'}"`, {
+        duration: 7000,
+        action: { label: 'Undo', onClick: () => restoreTask(snapshot) },
+      });
+    }
   };
 
   const registerAssetToVault = async (asset, taskTitle = '') => {
@@ -778,6 +815,79 @@ export default function App() {
     return () => window.removeEventListener('paste', handlePaste);
   }, []);
 
+  // Ctrl+K / Cmd+K: jump to the capture box from anywhere
+  const captureInputRef = useRef(null);
+  const focusCapture = () => {
+    setActiveTab('feed');
+    // Wait for the feed tab to render before focusing
+    setTimeout(() => captureInputRef.current?.focus(), 0);
+  };
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        focusCapture();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Drag files anywhere: attaches to the capture draft (or uploads straight to the Vault on that tab)
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dropTargetRef = useRef({ activeTab });
+  dropTargetRef.current.activeTab = activeTab;
+  const dropHandlersRef = useRef({});
+  useEffect(() => {
+    let depth = 0;
+    const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+    const onEnter = (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth++;
+      setIsDraggingFiles(true);
+    };
+    const onOver = (e) => {
+      if (hasFiles(e)) e.preventDefault();
+    };
+    const onLeave = (e) => {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setIsDraggingFiles(false);
+    };
+    const onDrop = (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      setIsDraggingFiles(false);
+      const files = e.dataTransfer.files;
+      if (files?.length) dropHandlersRef.current.handle?.(files);
+    };
+    window.addEventListener('dragenter', onEnter);
+    window.addEventListener('dragover', onOver);
+    window.addEventListener('dragleave', onLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onEnter);
+      window.removeEventListener('dragover', onOver);
+      window.removeEventListener('dragleave', onLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, []);
+  dropHandlersRef.current.handle = async (fileList) => {
+    if (dropTargetRef.current.activeTab === 'vault') {
+      await handleDirectVaultUpload(fileList);
+      toast.success(`Added ${fileList.length} file(s) to the Vault`);
+      return;
+    }
+    const parsed = await readFilesAsDataURLs(fileList);
+    const images = parsed.filter(f => f.type?.startsWith('image/'));
+    const docs = parsed.filter(f => !f.type?.startsWith('image/'));
+    if (images.length) setImagesDraft(prev => [...prev, ...images]);
+    if (docs.length) setDocsDraft(prev => [...prev, ...docs]);
+    focusCapture();
+  };
+
   // Image Upload handler (supports Ctrl+LMB multiple files)
   const handleImageUpload = async (e) => {
     const fileList = e.target.files;
@@ -917,37 +1027,154 @@ export default function App() {
     setShowAdvancedInputs(false);
   };
 
-  // Downvote / Demote Task
+  // Downvote / Demote Task (undoable)
   const handleDownvote = (taskId) => {
+    const before = tasksRef.current.find(t => t.id === taskId);
+    if (!before) return;
     commitTask(taskId, t => ({
       ...t,
       downvotes: (t.downvotes || 0) + 1,
       lastInteractedAt: Date.now()
     }));
-  };
-
-  // Toggle Complete Task
-  const handleToggleComplete = (taskId) => {
-    commitTask(taskId, t => {
-      const isDone = !t.completed;
-      return {
-        ...t,
-        completed: isDone,
-        completedAt: isDone ? Date.now() : null,
-        lastInteractedAt: Date.now()
-      };
+    toast.info(`Demoted "${before.title}"`, {
+      action: {
+        label: 'Undo',
+        onClick: () => commitTask(taskId, t => ({ ...t, downvotes: before.downvotes || 0, lastInteractedAt: before.lastInteractedAt })),
+      },
     });
   };
 
-  // Toggle Subtask Checkbox
-  const handleToggleSubtask = (taskId, subtaskId) => {
+  // Pin keeps a task at the top of the feed regardless of score (no score change)
+  const handleTogglePin = (taskId) => {
+    commitTask(taskId, t => ({ ...t, pinnedAt: t.pinnedAt ? null : Date.now() }));
+  };
+
+  // Active / Waiting / Milestone (+ optional "waiting on" note and resume date)
+  const handleSetTaskState = (taskId, patch) => {
+    commitTask(taskId, t => ({ ...t, ...patch, lastInteractedAt: Date.now() }));
+  };
+
+  // ── Completion: animation → commit → Undo toast → optional media clean-up ──
+  const [completingIds, setCompletingIds] = useState(() => new Set());
+  const mediaToastRef = useRef(new Map()); // taskId → toast id of the "remove media" offer
+
+  const formatBytes = (bytes) => (bytes >= 1024 * 1024
+    ? `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`);
+
+  // Removes a completed task's local media; Vault copies still used by other tasks are kept.
+  const purgeTaskMedia = async (taskId) => {
+    const task = tasksRef.current.find(t => t.id === taskId);
+    if (!task) return;
+    const media = getTaskMedia(task);
+    const urls = new Set(media.map(m => m.url));
+    const ids = new Set(media.map(m => m.id).filter(Boolean));
+    const usedElsewhere = (asset) => tasksRef.current.some(t => t.id !== taskId &&
+      getTaskMedia(t).some(m => (asset.id && m.id === asset.id) || m.url === asset.url));
+
+    commitTask(taskId, t => stripTaskMedia(t));
+
+    const removable = vaultAssets.filter(v => (ids.has(v.id) || urls.has(v.url)) && !usedElsewhere(v));
+    for (const asset of removable) {
+      await deleteVaultAssetFromDB(asset.id);
+      syncSingleVaultDelete(asset, userRef.current);
+    }
+    const removedIds = new Set(removable.map(a => a.id));
+    setVaultAssets(prev => prev.filter(v => !removedIds.has(v.id)));
+    toast.success(`Removed media from "${task.title}". Notes and steps were kept.`);
+  };
+
+  const offerMediaCleanup = async (task) => {
+    const media = getTaskMedia(task);
+    if (media.length === 0) return;
+    const sizes = await Promise.all(media.map(async m => (await getBlobForUrl(m.url))?.size || 0));
+    const total = sizes.reduce((a, b) => a + b, 0);
+    if (total < MEDIA_CLEANUP_MIN_BYTES) return;
+    // Still completed? (the user may have pressed Undo meanwhile)
+    if (!tasksRef.current.find(t => t.id === task.id)?.completed) return;
+    const id = toast.info(`Keep notes, remove ${formatBytes(total)} of media from "${task.title}"?`, {
+      duration: 12000,
+      action: { label: 'Remove media', onClick: () => purgeTaskMedia(task.id) },
+    });
+    mediaToastRef.current.set(task.id, id);
+  };
+
+  const setTaskCompleted = (taskId, done) => {
     commitTask(taskId, t => ({
       ...t,
-      subtasks: (t.subtasks || []).map(s =>
-        s.id === subtaskId ? { ...s, done: !s.done } : s
-      ),
+      completed: done,
+      completedAt: done ? Date.now() : null,
+      pinnedAt: done ? null : t.pinnedAt, // finishing a task releases its pin
       lastInteractedAt: Date.now()
     }));
+  };
+
+  const handleToggleComplete = (taskId, { animate = false } = {}) => {
+    const before = tasksRef.current.find(t => t.id === taskId);
+    if (!before) return;
+
+    if (before.completed) {
+      setTaskCompleted(taskId, false);
+      return;
+    }
+
+    const finish = () => {
+      setCompletingIds(prev => {
+        const next = new Set(prev);
+        next.delete(taskId);
+        return next;
+      });
+      setTaskCompleted(taskId, true);
+      toast.success(`Completed "${before.title}"`, {
+        duration: 6000,
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            dismissToast(mediaToastRef.current.get(taskId));
+            commitTask(taskId, t => ({ ...t, completed: false, completedAt: null, pinnedAt: before.pinnedAt || null }));
+          },
+        },
+      });
+      offerMediaCleanup(before);
+    };
+
+    if (animate) {
+      setCompletingIds(prev => new Set(prev).add(taskId));
+      setTimeout(finish, 300);
+    } else {
+      finish();
+    }
+  };
+
+  // Toggle a step from the feed: updates the step inside its phase when the task has phases
+  const handleToggleSubtask = (taskId, subtaskId) => {
+    commitTask(taskId, t => ({ ...toggleStep(t, subtaskId), lastInteractedAt: Date.now() }));
+  };
+
+  // ── Merge: fold the open task into another one (undoable) ──
+  const [mergeSourceId, setMergeSourceId] = useState(null);
+  const [mergeSearch, setMergeSearch] = useState('');
+
+  const handleMergeInto = async (sourceId, targetId) => {
+    const source = tasksRef.current.find(t => t.id === sourceId);
+    const target = tasksRef.current.find(t => t.id === targetId);
+    if (!source || !target || sourceId === targetId) return;
+
+    commitTask(targetId, () => mergeTasks(target, source));
+    await removeTask(sourceId, { silent: true });
+    setMergeSourceId(null);
+    setMergeSearch('');
+    setSelectedTaskId(targetId);
+    toast.success(`Merged "${source.title}" into "${target.title}"`, {
+      duration: 8000,
+      action: {
+        label: 'Undo',
+        onClick: async () => {
+          commitTask(targetId, () => target);
+          await restoreTask(source);
+        },
+      },
+    });
   };
 
   // Audio Playback
@@ -995,8 +1222,19 @@ export default function App() {
     };
   }, []);
 
+  // Pinned tasks are always shown first (oldest pin on top) and don't use up
+  // ranked slots; waiting tasks stay out of the feed until their resume date.
+  const pinnedTasks = useMemo(() => {
+    return activeTasks.filter(isPinned).sort((a, b) => a.pinnedAt - b.pinnedAt);
+  }, [activeTasks]);
+
+  const waitingTasks = useMemo(() => {
+    return activeTasks.filter(t => !isPinned(t) && isTaskWaiting(t, scoringNow));
+  }, [activeTasks, scoringNow]);
+
   const scoredActiveTasks = useMemo(() => {
     return activeTasks
+      .filter(t => !isPinned(t) && !isTaskWaiting(t, scoringNow))
       .map(t => ({
         ...t,
         _score: calculateRelevanceScore(t, scoringNow)
@@ -1004,14 +1242,20 @@ export default function App() {
       .sort((a, b) => b._score - a._score);
   }, [activeTasks, scoringNow]);
 
-  // Feed count: Minimum 3 (if available) and Maximum 5 tasks displayed
+  // Feed count: Minimum 3 (if available) and Maximum 5 ranked tasks displayed
   const displayLimit = useMemo(() => {
     return calculateTopFocusCount(scoredActiveTasks.length);
   }, [scoredActiveTasks.length]);
 
   const feedTasks = useMemo(() => {
-    return scoredActiveTasks.slice(0, displayLimit);
-  }, [scoredActiveTasks, displayLimit]);
+    return [...pinnedTasks, ...scoredActiveTasks.slice(0, displayLimit)];
+  }, [pinnedTasks, scoredActiveTasks, displayLimit]);
+
+  // Soonest date a waiting task comes back (for the "waiting" line under the feed)
+  const nextResumeAt = useMemo(() => {
+    const dates = waitingTasks.map(t => t.resumeAt).filter(Boolean);
+    return dates.length ? Math.min(...dates) : null;
+  }, [waitingTasks]);
 
   // Directory Filtered Tasks
   const directoryTasks = useMemo(() => {
@@ -1035,7 +1279,7 @@ export default function App() {
     <div className="min-h-screen bg-black text-white flex flex-col font-sans selection:bg-white selection:text-black">
       
       {/* ────────────────── BALANCED CLEAN HEADER ────────────────── */}
-      <header className="border-b border-neutral-800 bg-black/90 backdrop-blur sticky top-0 z-50 px-6 py-3">
+      <header className="border-b border-neutral-800 bg-black/90 backdrop-blur sticky top-0 z-50 px-4 sm:px-6 py-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <div className="relative max-w-6xl mx-auto flex items-center justify-between min-h-[44px]">
           
           {/* Left Brand container & Sync Status Indicator */}
@@ -1086,8 +1330,8 @@ export default function App() {
             )}
           </div>
 
-          {/* Centered Segmented Navigation - Absolutely centered so it NEVER moves */}
-          <nav className="absolute left-1/2 -translate-x-1/2 flex items-center gap-1 bg-neutral-950 p-1.5 rounded-xl border border-neutral-800 shadow-sm z-20">
+          {/* Centered Segmented Navigation (desktop). Phones use the bottom tab bar. */}
+          <nav className="absolute left-1/2 -translate-x-1/2 hidden md:flex items-center gap-1 bg-neutral-950 p-1.5 rounded-xl border border-neutral-800 shadow-sm z-20">
             <button 
               onClick={() => setActiveTab('feed')}
               className={`px-4 py-2 rounded-lg text-sm font-semibold transition ${
@@ -1321,7 +1565,7 @@ export default function App() {
       </header>
 
       {/* ────────────────── MAIN SCREEN ────────────────── */}
-      <main className="flex-1 max-w-6xl w-full mx-auto p-4 sm:p-6">
+      <main className="flex-1 max-w-6xl w-full mx-auto p-3 sm:p-6 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-6">
 
         {/* ═══════════ TAB 1: TASK FEED ═══════════ */}
         {activeTab === 'feed' && (
@@ -1346,18 +1590,28 @@ export default function App() {
                 )}
 
                 {/* Primary Input Line */}
-                <input 
-                  type="text" 
-                  value={inputText}
-                  onChange={(e) => setInputText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !showAdvancedInputs) {
-                      handleCreateTask();
-                    }
-                  }}
-                  placeholder={appendTaskId ? "Add details or attachments to append..." : "Add a task or thought..."}
-                  className="w-full bg-black text-white placeholder-neutral-500 text-base px-4 py-3 rounded-xl border border-neutral-800 focus:outline-none focus:border-white transition"
-                />
+                <div className="relative">
+                  <input
+                    ref={captureInputRef}
+                    type="text"
+                    value={inputText}
+                    onChange={(e) => setInputText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !showAdvancedInputs) {
+                        handleCreateTask();
+                      }
+                      if (e.key === 'Escape') e.currentTarget.blur();
+                    }}
+                    placeholder={appendTaskId ? "Add details or attachments to append..." : "Add a task or thought..."}
+                    className="w-full bg-black text-white placeholder-neutral-500 text-base px-4 py-3 sm:pr-16 rounded-xl border border-neutral-800 focus:outline-none focus:border-white transition peer"
+                  />
+                  {/* Shortcut hint (desktop only, hidden while typing) */}
+                  {!inputText && (
+                    <kbd className="hidden sm:block absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-mono text-neutral-500 border border-neutral-800 rounded-md px-1.5 py-0.5 pointer-events-none peer-focus:opacity-0 transition">
+                      Ctrl K
+                    </kbd>
+                  )}
+                </div>
 
                 {/* Optional Extended Details Drawer */}
                 {showAdvancedInputs && (
@@ -1611,42 +1865,75 @@ export default function App() {
 
               {/* Feed Cards List (Clean, No Headings) */}
               <div className="flex flex-col gap-4">
-                {feedTasks.map((task) => (
-                  <article 
+                {feedTasks.map((task) => {
+                  const pinned = isPinned(task);
+                  const completing = completingIds.has(task.id);
+                  return (
+                  <article
                     key={task.id}
-                    className="bg-neutral-950 border border-neutral-800 hover:border-neutral-700 rounded-2xl p-5 transition flex gap-3.5 items-start group shadow-sm"
+                    className={`bg-neutral-950 border rounded-2xl p-4 sm:p-5 transition flex gap-3 sm:gap-3.5 items-start group shadow-sm ${
+                      pinned ? 'border-neutral-600' : 'border-neutral-800 hover:border-neutral-700'
+                    } ${completing ? 'card-completing' : ''}`}
                   >
-                    {/* Compact, Non-Stretched Downvote Button */}
-                    <button 
-                      onClick={() => handleDownvote(task.id)}
-                      title="Demote / Lower in feed"
-                      className="self-start p-2 rounded-xl bg-black border border-neutral-800 hover:border-neutral-700 text-neutral-400 hover:text-white transition flex items-center justify-center"
-                    >
-                      <ArrowDown size={16} />
-                    </button>
+                    {/* Left rail: Demote + Pin */}
+                    <div className="flex flex-col gap-1.5 self-start">
+                      <button
+                        onClick={() => handleDownvote(task.id)}
+                        title="Demote / Lower in feed"
+                        aria-label="Demote"
+                        className="p-2.5 sm:p-2 rounded-xl bg-black border border-neutral-800 hover:border-neutral-700 text-neutral-400 hover:text-white transition flex items-center justify-center"
+                      >
+                        <ArrowDown size={16} />
+                      </button>
+                      <button
+                        onClick={() => handleTogglePin(task.id)}
+                        title={pinned ? 'Unpin' : 'Pin to top of feed'}
+                        aria-label={pinned ? 'Unpin' : 'Pin'}
+                        aria-pressed={pinned}
+                        className={`p-2.5 sm:p-2 rounded-xl border transition flex items-center justify-center ${
+                          pinned
+                            ? 'bg-white text-black border-white'
+                            : 'bg-black border-neutral-800 hover:border-neutral-700 text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        {pinned ? <PinOff size={16} /> : <Pin size={16} />}
+                      </button>
+                    </div>
 
                     {/* Card Main Body */}
                     <div className="flex-1 min-w-0">
                       <div className="flex items-start justify-between gap-3">
-                        <span className="text-xs text-neutral-400">
-                          {formatTimeAgo(task.createdAt)}
-                        </span>
+                        <div className="flex items-center gap-2 flex-wrap text-xs text-neutral-400 pt-1">
+                          <span>{formatTimeAgo(task.createdAt)}</span>
+                          {pinned && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-white">
+                              <Pin size={11} /> Pinned
+                            </span>
+                          )}
+                          {task.state === TASK_STATES.milestone && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-300">
+                              <Target size={11} /> Milestone
+                            </span>
+                          )}
+                        </div>
 
-                        <div className="flex items-center gap-1.5">
-                          <button 
+                        <div className="flex items-center gap-1 sm:gap-1.5">
+                          <button
                             onClick={() => {
                               setSelectedTaskId(task.id);
                               setActiveTab('workstation');
                             }}
                             title="Inspect in Workstation"
-                            className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-900 transition"
+                            aria-label="Open in Workstation"
+                            className="p-2.5 sm:p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-900 transition"
                           >
                             <Eye size={16} />
                           </button>
-                          <button 
-                            onClick={() => handleToggleComplete(task.id)}
+                          <button
+                            onClick={() => handleToggleComplete(task.id, { animate: true })}
                             title="Mark Complete"
-                            className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-900 transition"
+                            aria-label="Mark complete"
+                            className={`p-2.5 sm:p-1.5 rounded-lg hover:bg-neutral-900 transition ${completing ? 'text-emerald-400' : 'text-neutral-400 hover:text-white'}`}
                           >
                             <CheckCircle2 size={18} />
                           </button>
@@ -1766,28 +2053,59 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* Inline Subtasks */}
-                      {task.subtasks && task.subtasks.length > 0 && (
-                        <div className="mt-3.5 pt-3 border-t border-neutral-800/80 space-y-2">
-                          {task.subtasks.map((sub) => (
-                            <div key={sub.id} className="flex items-center gap-2.5 text-sm text-neutral-300">
-                              <input 
-                                type="checkbox" 
-                                checked={sub.done} 
-                                onChange={() => handleToggleSubtask(task.id, sub.id)}
-                                className="h-4 w-4 rounded border-neutral-700 bg-black text-white cursor-pointer" 
-                              />
-                              <span className={sub.done ? 'line-through text-neutral-500' : ''}>
-                                {sub.title}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
+                      {/* Inline steps: for phased tasks only the current phase is surfaced */}
+                      {(() => {
+                        const { steps, activePhase } = getFeedSteps(task);
+                        if (steps.length === 0) return null;
+                        const done = steps.filter(s => s.done).length;
+                        return (
+                          <div className="mt-3.5 pt-3 border-t border-neutral-800/80 space-y-1">
+                            {activePhase && (
+                              <div className="flex items-center justify-between text-[11px] text-neutral-500 mb-1.5">
+                                <span className="font-semibold uppercase tracking-wider truncate">
+                                  Phase {activePhase.index + 1}/{activePhase.total} · {activePhase.phase.name}
+                                </span>
+                                <span className="font-mono shrink-0 ml-2">{done}/{steps.length}</span>
+                              </div>
+                            )}
+                            {steps.map((sub) => (
+                              <label key={sub.id} className="flex items-center gap-3 text-sm text-neutral-300 py-1 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={!!sub.done}
+                                  onChange={() => handleToggleSubtask(task.id, sub.id)}
+                                  className="h-5 w-5 sm:h-4 sm:w-4 shrink-0 rounded border-neutral-700 bg-black text-white cursor-pointer"
+                                />
+                                <span className={sub.done ? 'line-through text-neutral-500' : ''}>
+                                  {sub.title}
+                                </span>
+                              </label>
+                            ))}
+                          </div>
+                        );
+                      })()}
 
                     </div>
                   </article>
-                ))}
+                  );
+                })}
+
+                {/* Waiting tasks are parked out of the feed */}
+                {waitingTasks.length > 0 && (
+                  <button
+                    onClick={() => {
+                      setDirectoryFilter('active');
+                      setIsDirectoryOpen(true);
+                    }}
+                    className="self-center inline-flex items-center gap-2 px-3.5 py-2 rounded-full border border-neutral-800 bg-neutral-950 text-xs text-neutral-400 hover:text-white hover:border-neutral-700 transition"
+                  >
+                    <Hourglass size={13} />
+                    <span>
+                      {waitingTasks.length} waiting
+                      {nextResumeAt ? ` · next back ${new Date(nextResumeAt).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}` : ''}
+                    </span>
+                  </button>
+                )}
 
                 {/* Empty State */}
                 {feedTasks.length === 0 && (
@@ -1815,8 +2133,8 @@ export default function App() {
                   title="Drag to resize directory column width"
                 />
 
-                <div style={{ width: `${feedDirectoryWidth}px` }} className="shrink-0 flex flex-col gap-4 max-w-full">
-                  <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-5 flex flex-col gap-3.5 sticky top-20">
+                <div style={{ '--dir-w': `${feedDirectoryWidth}px` }} className="shrink-0 flex flex-col gap-4 w-full lg:w-[var(--dir-w)] max-w-full">
+                  <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-5 flex flex-col gap-3.5 lg:sticky lg:top-20">
                     
                     {/* Search Bar */}
                     <div className="relative">
@@ -1859,16 +2177,17 @@ export default function App() {
                     </div>
 
                     {/* Task List */}
-                    <div className="flex flex-col gap-2 max-h-[550px] overflow-y-auto pr-1">
+                    <div className="flex flex-col gap-2 lg:max-h-[550px] lg:overflow-y-auto pr-1">
                       {directoryTasks.map((t) => (
                         <div 
                           key={t.id}
                           className="bg-black border border-neutral-800/80 hover:border-neutral-700 rounded-xl p-3 flex items-start justify-between gap-3 transition group"
                         >
                           <div className="flex items-start gap-2.5 min-w-0">
-                            <button 
+                            <button
                               onClick={() => handleToggleComplete(t.id)}
-                              className="mt-0.5 text-neutral-500 hover:text-white"
+                              title={t.completed ? 'Mark not done' : 'Mark complete'}
+                              className="-m-1.5 p-1.5 text-neutral-500 hover:text-white"
                             >
                               <CheckCircle2 size={16} className={t.completed ? 'text-white' : ''} />
                             </button>
@@ -1876,8 +2195,15 @@ export default function App() {
                               <h4 className={`text-sm font-semibold truncate ${t.completed ? 'line-through text-neutral-500' : 'text-neutral-200'}`}>
                                 {t.title}
                               </h4>
-                              <div className="flex items-center gap-2 mt-1 text-[11px] text-neutral-500">
+                              <div className="flex items-center gap-2 mt-1 text-[11px] text-neutral-500 flex-wrap">
                                 <span>{formatTimeAgo(t.createdAt)}</span>
+                                {isPinned(t) && !t.completed && <span className="text-white inline-flex items-center gap-0.5"><Pin size={10} /> Pinned</span>}
+                                {isTaskWaiting(t) && !t.completed && (
+                                  <span className="text-sky-300 inline-flex items-center gap-0.5" title={t.waitingOn || 'Waiting'}>
+                                    <Hourglass size={10} /> Waiting{t.resumeAt ? ` till ${new Date(t.resumeAt).toLocaleDateString([], { day: 'numeric', month: 'short' })}` : ''}
+                                  </span>
+                                )}
+                                {t.state === TASK_STATES.milestone && <span className="text-amber-300 inline-flex items-center gap-0.5"><Target size={10} /> Milestone</span>}
                                 {t.audioUrl && <span>• Voice</span>}
                                 {t.images?.length > 0 && <span>• Image</span>}
                                 {t.documents?.length > 0 && <span>• Doc</span>}
@@ -1885,32 +2211,41 @@ export default function App() {
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
+                          <div className="flex items-center gap-0.5 sm:gap-1 sm:opacity-80 sm:group-hover:opacity-100">
                             {!t.completed && (
-                              <button 
+                              <button
+                                onClick={() => handleTogglePin(t.id)}
+                                title={isPinned(t) ? 'Unpin' : 'Pin to top of feed'}
+                                className={`p-2 sm:p-1 rounded hover:bg-neutral-900 ${isPinned(t) ? 'text-white' : 'text-neutral-500 hover:text-white'}`}
+                              >
+                                {isPinned(t) ? <PinOff size={14} /> : <Pin size={14} />}
+                              </button>
+                            )}
+                            {!t.completed && (
+                              <button
                                 onClick={() => handleDownvote(t.id)}
                                 title="Demote"
-                                className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-white"
+                                className="p-2 sm:p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-white"
                               >
                                 <ArrowDown size={14} />
                               </button>
                             )}
-                            <button 
+                            <button
                               onClick={() => {
                                 setSelectedTaskId(t.id);
                                 setActiveTab('workstation');
                               }}
                               title="Open in Workstation"
-                              className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-white"
+                              className="p-2 sm:p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-white"
                             >
                               <Eye size={14} />
                             </button>
-                            <ConfirmDeleteButton 
+                            <ConfirmDeleteButton
                               onConfirm={() => removeTask(t.id)}
                               title="Delete"
                               confirmTitle="Click tick to confirm delete"
-                              className="p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-red-400 transition"
-                              confirmClassName="p-1 rounded bg-red-600 text-white animate-pulse transition"
+                              className="p-2 sm:p-1 rounded hover:bg-neutral-900 text-neutral-500 hover:text-red-400 transition"
+                              confirmClassName="p-2 sm:p-1 rounded bg-red-600 text-white animate-pulse transition"
                               iconSize={14}
                             />
                           </div>
@@ -1934,13 +2269,28 @@ export default function App() {
 
         {/* ═══════════ TAB 2: WORKSTATION VIEW (DEEP STUDIO) ═══════════ */}
         {activeTab === 'workstation' && (
-          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-6 min-h-[720px] flex flex-col gap-5 shadow-2xl">
-            
+          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-3 sm:p-6 lg:min-h-[720px] flex flex-col gap-4 sm:gap-5 shadow-2xl">
+
             {/* Top Bar inside Workstation (Clean, No Redundant Headings) */}
             <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
-              <button 
+              {/* Phones: list ⇄ detail navigation */}
+              <div className="lg:hidden">
+                {selectedTaskId ? (
+                  <button
+                    onClick={() => setSelectedTaskId(null)}
+                    className="flex items-center gap-1 pl-1.5 pr-3 py-2 rounded-xl text-sm font-semibold text-neutral-300 hover:text-white hover:bg-neutral-900 transition"
+                  >
+                    <ChevronLeft size={18} />
+                    <span>All tasks</span>
+                  </button>
+                ) : (
+                  <span className="px-1 text-sm font-semibold text-white">Tasks ({directoryTasks.length})</span>
+                )}
+              </div>
+
+              <button
                 onClick={() => setIsWorkstationSidebarOpen(!isWorkstationSidebarOpen)}
-                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                className={`hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
                   isWorkstationSidebarOpen 
                     ? 'bg-neutral-800 text-white border-neutral-700' 
                     : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-400 hover:text-white border-neutral-800'
@@ -1950,9 +2300,9 @@ export default function App() {
                 <span>Tasks ({tasks.length})</span>
               </button>
 
-              <button 
+              <button
                 onClick={() => setActiveTab('feed')}
-                className="px-4 py-1.5 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 rounded-xl text-xs sm:text-sm font-semibold transition"
+                className="hidden md:block px-4 py-1.5 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 rounded-xl text-xs sm:text-sm font-semibold transition"
               >
                 Back to Feed
               </button>
@@ -1962,11 +2312,13 @@ export default function App() {
             <div className="flex flex-col lg:flex-row gap-4 flex-1 items-start w-full">
               
               {/* ── PANEL 1: TASK SELECTOR (TOGGLEABLE & RESIZABLE) ── */}
-              {isWorkstationSidebarOpen && (
+              {(isWorkstationSidebarOpen || !selectedTaskId) && (
                 <>
-                  <div 
-                    style={{ width: `${workstationSidebarWidth}px` }}
-                    className="shrink-0 bg-black border border-neutral-800 rounded-xl p-3 flex flex-col gap-2.5 sticky top-20 max-h-[640px]"
+                  {/* Phones: the list is its own screen and hides once a task is open.
+                      Desktop: shown unless collapsed with the "Tasks" toggle. */}
+                  <div
+                    style={{ '--sidebar-w': `${workstationSidebarWidth}px` }}
+                    className={`${selectedTaskId ? 'hidden lg:flex' : 'flex'} ${!isWorkstationSidebarOpen ? 'lg:hidden' : ''} w-full lg:w-[var(--sidebar-w)] shrink-0 bg-black border border-neutral-800 rounded-xl p-3 flex-col gap-2.5 lg:sticky lg:top-20 lg:max-h-[640px]`}
                   >
                   
                   {/* Task search (no redundant heading) */}
@@ -2010,7 +2362,7 @@ export default function App() {
                   </div>
 
                   {/* Task List */}
-                  <div className="flex flex-col gap-1.5 overflow-y-auto max-h-[480px] pr-1">
+                  <div className="flex flex-col gap-1.5 lg:overflow-y-auto lg:max-h-[480px] pr-1">
                     {directoryTasks.map(t => {
                       const isSelected = selectedTaskId === t.id;
                       const tSteps = (t.phases && t.phases.length > 0)
@@ -2022,8 +2374,11 @@ export default function App() {
                       return (
                         <button
                           key={t.id}
-                          onClick={() => setSelectedTaskId(t.id)}
-                          className={`text-left p-2.5 rounded-lg border transition flex flex-col gap-1 ${
+                          onClick={() => {
+                            setSelectedTaskId(t.id);
+                            window.scrollTo({ top: 0 });
+                          }}
+                          className={`text-left p-3 lg:p-2.5 rounded-lg border transition flex flex-col gap-1 ${
                             isSelected 
                               ? 'bg-neutral-900 border-white text-white shadow-sm' 
                               : 'bg-neutral-950/70 border-neutral-800/80 hover:border-neutral-700 text-neutral-300'
@@ -2034,7 +2389,12 @@ export default function App() {
                           </span>
 
                           <div className="flex items-center justify-between text-[10px] text-neutral-500">
-                            <span>{formatTimeAgo(t.createdAt)}</span>
+                            <span className="flex items-center gap-1.5">
+                              {formatTimeAgo(t.createdAt)}
+                              {isPinned(t) && !t.completed && <Pin size={10} className="text-white" />}
+                              {isTaskWaiting(t) && !t.completed && <Hourglass size={10} className="text-sky-300" />}
+                              {t.state === TASK_STATES.milestone && <Target size={10} className="text-amber-300" />}
+                            </span>
                             {totalSteps > 0 && (
                               <span className="font-mono">{doneSteps}/{totalSteps} steps</span>
                             )}
@@ -2052,9 +2412,9 @@ export default function App() {
                 </div>
 
                 {/* Draggable Vertical Splitter Handle */}
-                <div 
+                <div
                   onMouseDown={handleSidebarResizeStart}
-                  className="w-1.5 hover:w-2 bg-neutral-800 hover:bg-neutral-600 active:bg-white cursor-col-resize rounded-full self-stretch select-none transition-all hidden lg:block shrink-0"
+                  className={`w-1.5 hover:w-2 bg-neutral-800 hover:bg-neutral-600 active:bg-white cursor-col-resize rounded-full self-stretch select-none transition-all hidden shrink-0 ${isWorkstationSidebarOpen ? 'lg:block' : ''}`}
                   title="Drag to resize task sidebar"
                 />
               </>
@@ -2066,12 +2426,8 @@ export default function App() {
                   const current = tasks.find(t => t.id === selectedTaskId);
                   if (!current) return <p className="flex-1 text-neutral-500">Task not found.</p>;
 
-                  // Initialize phases if none exist
-                  const taskPhases = (current.phases && current.phases.length > 0)
-                    ? current.phases
-                    : (current.subtasks && current.subtasks.length > 0 ? [
-                        { id: 'default-p1', name: 'Checkpoints', subtasks: current.subtasks }
-                      ] : []);
+                  // Phases (or one implicit phase built from flat steps)
+                  const taskPhases = getTaskPhases(current);
 
                   // Overall progress: Single source of truth from taskPhases (or current.subtasks if no phases)
                   const allSubtasks = taskPhases.length > 0
@@ -2092,20 +2448,28 @@ export default function App() {
                     }));
                   };
 
-                  // Update phases helper: keeps phases & subtasks perfectly in sync with zero ghost steps
+                  // Update phases helper: keeps phases & subtasks in sync (never mutates state)
                   const updatePhases = (updatedPhases) => {
-                    const flattened = updatedPhases.flatMap(p => p.subtasks || []);
-                    updateCurrentTask({
-                      phases: updatedPhases,
-                      subtasks: flattened
-                    });
+                    commitTask(current.id, t => ({ ...withPhases(t, updatedPhases), lastInteractedAt: Date.now() }));
+                  };
+                  const updatePhaseSteps = (pIdx, mapSteps) => {
+                    updatePhases(taskPhases.map((p, i) => (i === pIdx ? { ...p, subtasks: mapSteps(p.subtasks || []) } : p)));
+                  };
+
+                  const currentState = current.state === TASK_STATES.waiting || current.state === TASK_STATES.milestone
+                    ? current.state
+                    : TASK_STATES.active;
+                  const toDateInput = (ts) => {
+                    if (!ts) return '';
+                    const d = new Date(ts);
+                    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
                   };
 
                   return (
                     <div className="flex-1 min-w-0 grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
                       
                       {/* CENTER: ACTION & PHASED ROADMAPS */}
-                      <div className="xl:col-span-7 bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-5 shadow-sm">
+                      <div className="xl:col-span-7 bg-black border border-neutral-800 rounded-xl p-4 sm:p-5 flex flex-col gap-5 shadow-sm">
                         
                         {/* Task Title & Mark Done Button on the Top Right */}
                         <div className="flex items-center justify-between gap-3 border-b border-neutral-800/80 pb-3 flex-wrap sm:flex-nowrap">
@@ -2122,18 +2486,103 @@ export default function App() {
                             />
                           </div>
 
-                          <button 
-                            onClick={() => updateCurrentTask({ completed: !current.completed, completedAt: !current.completed ? Date.now() : null })}
-                            className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold border transition shrink-0 ${
-                              current.completed 
-                                ? 'bg-white text-black border-white shadow' 
-                                : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
-                            }`}
-                          >
-                            <CheckCircle2 size={16} />
-                            <span>{current.completed ? "Done" : "Mark Done"}</span>
-                          </button>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {!current.completed && (
+                              <button
+                                onClick={() => handleTogglePin(current.id)}
+                                title={isPinned(current) ? 'Unpin from feed' : 'Pin to top of feed'}
+                                className={`p-2.5 rounded-xl border transition ${
+                                  isPinned(current)
+                                    ? 'bg-white text-black border-white'
+                                    : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
+                                }`}
+                              >
+                                {isPinned(current) ? <PinOff size={15} /> : <Pin size={15} />}
+                              </button>
+                            )}
+                            <button
+                              onClick={() => {
+                                setMergeSearch('');
+                                setMergeSourceId(current.id);
+                              }}
+                              title="Merge this task into another one"
+                              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800 transition"
+                            >
+                              <GitMerge size={15} />
+                              <span>Merge</span>
+                            </button>
+                            <button
+                              onClick={() => handleToggleComplete(current.id)}
+                              className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold border transition ${
+                                current.completed
+                                  ? 'bg-white text-black border-white shadow'
+                                  : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
+                              }`}
+                            >
+                              <CheckCircle2 size={16} />
+                              <span>{current.completed ? "Done" : "Mark Done"}</span>
+                            </button>
+                          </div>
                         </div>
+
+                        {/* Cognitive state: Active / Waiting / Milestone */}
+                        {!current.completed && (
+                          <div className="flex flex-col gap-2.5">
+                            <div className="grid grid-cols-3 gap-1 bg-neutral-950 p-1 rounded-xl border border-neutral-800 text-xs" role="radiogroup" aria-label="Task state">
+                              {[
+                                { value: TASK_STATES.active, label: 'Active', icon: Circle, active: 'bg-neutral-800 text-white' },
+                                { value: TASK_STATES.waiting, label: 'Waiting', icon: Hourglass, active: 'bg-sky-500/15 text-sky-300' },
+                                { value: TASK_STATES.milestone, label: 'Milestone', icon: Target, active: 'bg-amber-500/15 text-amber-300' },
+                              ].map(({ value, label, icon: Icon, active }) => (
+                                <button
+                                  key={value}
+                                  role="radio"
+                                  aria-checked={currentState === value}
+                                  onClick={() => handleSetTaskState(current.id, value === TASK_STATES.waiting
+                                    ? { state: value }
+                                    : { state: value, waitingOn: '', resumeAt: null })}
+                                  className={`flex items-center justify-center gap-1.5 py-2 rounded-lg font-semibold transition ${
+                                    currentState === value ? active : 'text-neutral-400 hover:text-white'
+                                  }`}
+                                >
+                                  <Icon size={13} />
+                                  <span>{label}</span>
+                                </button>
+                              ))}
+                            </div>
+
+                            {currentState === TASK_STATES.waiting && (
+                              <div className="flex flex-col sm:flex-row gap-2 bg-sky-500/5 border border-sky-500/20 rounded-xl p-2.5">
+                                <input
+                                  type="text"
+                                  value={current.waitingOn || ''}
+                                  onChange={(e) => handleSetTaskState(current.id, { waitingOn: e.target.value })}
+                                  placeholder="Waiting on… (e.g. reply from landlord)"
+                                  className="flex-1 bg-black text-xs text-white placeholder-neutral-500 px-3 py-2 rounded-lg border border-neutral-800 focus:outline-none focus:border-sky-400"
+                                />
+                                <label className="flex items-center gap-2 text-[11px] text-neutral-400">
+                                  <span className="shrink-0">Back in feed</span>
+                                  <input
+                                    type="date"
+                                    value={toDateInput(current.resumeAt)}
+                                    min={toDateInput(Date.now())}
+                                    onChange={(e) => {
+                                      // Resume at 8:00 local time on the chosen day
+                                      const [y, m, d] = e.target.value.split('-').map(Number);
+                                      handleSetTaskState(current.id, { resumeAt: e.target.value ? new Date(y, m - 1, d, 8).getTime() : null });
+                                    }}
+                                    className="bg-black text-xs text-white px-2.5 py-2 rounded-lg border border-neutral-800 focus:outline-none focus:border-sky-400 [color-scheme:dark]"
+                                  />
+                                </label>
+                              </div>
+                            )}
+                            {currentState === TASK_STATES.waiting && (
+                              <p className="text-[11px] text-neutral-500 -mt-1 px-1">
+                                Hidden from the feed {current.resumeAt ? `until ${new Date(current.resumeAt).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}` : 'until you set it back to Active'}.
+                              </p>
+                            )}
+                          </div>
+                        )}
 
                         {/* Overall Progress Bar */}
                         {totalSubtasks > 0 && (
@@ -2259,25 +2708,18 @@ export default function App() {
                                           <input 
                                             type="checkbox"
                                             checked={st.done}
-                                            onChange={() => {
-                                              const updatedPhases = [...taskPhases];
-                                              updatedPhases[pIdx].subtasks[sIdx].done = !st.done;
-                                              updatePhases(updatedPhases);
-                                            }}
-                                            className="h-3.5 w-3.5 rounded border-neutral-700 bg-black text-white cursor-pointer"
+                                            onChange={() => updatePhaseSteps(pIdx, steps => steps.map((s, i) => (i === sIdx ? { ...s, done: !s.done } : s)))}
+                                            className="h-5 w-5 sm:h-3.5 sm:w-3.5 shrink-0 rounded border-neutral-700 bg-black text-white cursor-pointer"
                                           />
                                           <span className={st.done ? 'line-through text-neutral-500 truncate' : 'truncate'}>
                                             {st.title}
                                           </span>
                                         </div>
 
-                                        <button 
-                                          onClick={() => {
-                                            const updatedPhases = [...taskPhases];
-                                            updatedPhases[pIdx].subtasks = updatedPhases[pIdx].subtasks.filter((_, idx) => idx !== sIdx);
-                                            updatePhases(updatedPhases);
-                                          }}
-                                          className="text-neutral-600 hover:text-red-400 opacity-0 group-hover:opacity-100 transition p-0.5"
+                                        <button
+                                          onClick={() => updatePhaseSteps(pIdx, steps => steps.filter((_, idx) => idx !== sIdx))}
+                                          title="Remove step"
+                                          className="text-neutral-600 hover:text-red-400 sm:opacity-0 sm:group-hover:opacity-100 transition p-1.5 sm:p-0.5"
                                         >
                                           <X size={12} />
                                         </button>
@@ -2291,14 +2733,12 @@ export default function App() {
                                         placeholder={`Add step to ${phase.name}...`}
                                         onKeyDown={(e) => {
                                           if (e.key === 'Enter' && e.target.value.trim()) {
-                                            const updatedPhases = [...taskPhases];
-                                            if (!updatedPhases[pIdx].subtasks) updatedPhases[pIdx].subtasks = [];
-                                            updatedPhases[pIdx].subtasks.push({
+                                            const title = e.target.value.trim();
+                                            updatePhaseSteps(pIdx, steps => [...steps, {
                                               id: Date.now().toString() + Math.random().toString(),
-                                              title: e.target.value.trim(),
+                                              title,
                                               done: false
-                                            });
-                                            updatePhases(updatedPhases);
+                                            }]);
                                             e.target.value = '';
                                           }
                                         }}
@@ -2327,7 +2767,7 @@ export default function App() {
                       </div>
 
                       {/* RIGHT: INTERACTIVE REFERENCE DOCK */}
-                      <div className="xl:col-span-5 bg-black border border-neutral-800 rounded-xl p-5 flex flex-col gap-5 sticky top-20 max-h-[640px] overflow-y-auto">
+                      <div className="xl:col-span-5 bg-black border border-neutral-800 rounded-xl p-4 sm:p-5 flex flex-col gap-5 xl:sticky xl:top-20 xl:max-h-[640px] xl:overflow-y-auto">
                         
                         {/* Reference Dock Header with "+ Add Reference" from Vault */}
                         <div className="flex items-center justify-between border-b border-neutral-800 pb-2.5">
@@ -2660,7 +3100,7 @@ export default function App() {
                                         />
                                         
                                         {/* Hover Overlay with Studio View, Unlink, and Delete */}
-                                        <div className="absolute inset-0 bg-black/70 opacity-0 group-hover:opacity-100 transition flex items-center justify-center gap-2 p-1">
+                                        <div className="absolute inset-x-0 bottom-0 sm:inset-0 bg-gradient-to-t from-black/85 to-transparent sm:bg-none sm:bg-black/70 sm:opacity-0 sm:group-hover:opacity-100 transition flex items-end sm:items-center justify-end sm:justify-center gap-2 p-1.5 sm:p-1">
                                           <button
                                             onClick={() => setStudioItem({ ...img, type: 'image' })}
                                             className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-white"
@@ -2765,7 +3205,7 @@ export default function App() {
                   );
                 })()
               ) : (
-                <div className="flex-1 min-w-0 flex flex-col items-center justify-center text-neutral-500 gap-3 border border-dashed border-neutral-800 rounded-xl p-16 text-center">
+                <div className="hidden lg:flex flex-1 min-w-0 flex-col items-center justify-center text-neutral-500 gap-3 border border-dashed border-neutral-800 rounded-xl p-16 text-center">
                   <Eye size={36} className="text-neutral-600" />
                   <p className="text-base font-semibold text-white">Select a task from the list</p>
                   <p className="text-xs text-neutral-400 max-w-sm">Choose any task on the left to review its phases, notes, and references.</p>
@@ -2778,7 +3218,7 @@ export default function App() {
 
         {/* ═══════════ TAB 3: VAULT VIEW ═══════════ */}
         {activeTab === 'vault' && (
-          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-6 min-h-[700px] flex flex-col gap-6">
+          <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 sm:p-6 lg:min-h-[700px] flex flex-col gap-5 sm:gap-6">
             
             {/* Vault Header */}
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-neutral-800 pb-5">
@@ -3402,6 +3842,103 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* ── Mobile bottom tab bar ── */}
+      <nav
+        className="md:hidden fixed bottom-0 inset-x-0 z-50 bg-black/95 backdrop-blur border-t border-neutral-800 pb-[env(safe-area-inset-bottom)]"
+        aria-label="Sections"
+      >
+        <div className="grid grid-cols-3">
+          {[
+            { id: 'feed', label: 'Feed', icon: ListTodo },
+            { id: 'workstation', label: 'Workstation', icon: LayoutGrid },
+            { id: 'vault', label: 'Vault', icon: HardDrive },
+          ].map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              onClick={() => setActiveTab(id)}
+              className={`flex flex-col items-center justify-center gap-1 py-2.5 text-[11px] font-semibold transition ${
+                activeTab === id ? 'text-white' : 'text-neutral-500'
+              }`}
+              aria-current={activeTab === id ? 'page' : undefined}
+            >
+              <Icon size={20} strokeWidth={activeTab === id ? 2.4 : 1.8} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+      </nav>
+
+      {/* ── Drop-anywhere overlay ── */}
+      {isDraggingFiles && (
+        <div className="fixed inset-0 z-[150] bg-black/70 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-none">
+          <div className="border-2 border-dashed border-neutral-500 rounded-3xl px-10 py-12 text-center bg-neutral-950/80">
+            <Upload size={28} className="mx-auto text-white mb-3" />
+            <p className="text-white font-semibold">
+              {activeTab === 'vault' ? 'Drop to add to the Vault' : 'Drop to attach to a new task'}
+            </p>
+            <p className="text-xs text-neutral-400 mt-1">Images, PDFs, documents, audio</p>
+          </div>
+        </div>
+      )}
+
+      {/* ── Merge picker ── */}
+      {mergeSourceId && (() => {
+        const source = tasks.find(t => t.id === mergeSourceId);
+        const q = mergeSearch.trim().toLowerCase();
+        const candidates = tasks
+          .filter(t => t.id !== mergeSourceId && !t.completed)
+          .filter(t => !q || t.title.toLowerCase().includes(q))
+          .sort((a, b) => (b.lastInteractedAt || 0) - (a.lastInteractedAt || 0));
+        return (
+          <div
+            className="fixed inset-0 z-[120] bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-6"
+            onClick={() => setMergeSourceId(null)}
+          >
+            <div
+              className="w-full sm:max-w-md bg-neutral-950 border border-neutral-800 rounded-t-2xl sm:rounded-2xl shadow-2xl p-4 flex flex-col gap-3 max-h-[80vh] pb-[max(1rem,env(safe-area-inset-bottom))]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="font-bold text-white text-sm flex items-center gap-2"><GitMerge size={15} /> Merge into another task</h3>
+                  <p className="text-xs text-neutral-400 mt-1 truncate">
+                    "{source?.title}" will be folded in: notes, steps, attachments and tags. Then it's removed.
+                  </p>
+                </div>
+                <button onClick={() => setMergeSourceId(null)} className="p-1.5 text-neutral-400 hover:text-white shrink-0">
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="relative">
+                <Search size={14} className="absolute left-3 top-3 text-neutral-500" />
+                <input
+                  autoFocus
+                  value={mergeSearch}
+                  onChange={(e) => setMergeSearch(e.target.value)}
+                  placeholder="Find the task to keep..."
+                  className="w-full bg-black text-sm text-white placeholder-neutral-500 pl-9 pr-3 py-2.5 rounded-xl border border-neutral-800 focus:outline-none focus:border-white"
+                />
+              </div>
+              <div className="flex-1 overflow-y-auto flex flex-col gap-1.5 min-h-[120px]">
+                {candidates.map(t => (
+                  <button
+                    key={t.id}
+                    onClick={() => handleMergeInto(mergeSourceId, t.id)}
+                    className="text-left px-3 py-3 rounded-xl bg-black border border-neutral-800 hover:border-neutral-600 text-sm text-neutral-200 hover:text-white transition flex items-center justify-between gap-3"
+                  >
+                    <span className="truncate">{t.title}</span>
+                    <span className="text-[11px] text-neutral-500 shrink-0">{formatTimeAgo(t.lastInteractedAt || t.createdAt)}</span>
+                  </button>
+                ))}
+                {candidates.length === 0 && (
+                  <p className="text-center text-xs text-neutral-500 py-8">No other active tasks match.</p>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       <Toaster />
     </div>

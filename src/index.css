@@ -8,5 +8,33 @@
   }
   body {
     @apply bg-black text-white min-h-screen font-sans;
+    -webkit-tap-highlight-color: transparent;
   }
+}
+
+@layer utilities {
+  /* Toast entrance */
+  .toast-in {
+    animation: toast-in 180ms ease-out;
+  }
+  /* Feed card leaving after "Mark complete" */
+  .card-completing {
+    animation: card-complete 320ms ease-in forwards;
+    pointer-events: none;
+  }
+}
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes card-complete {
+  0% { opacity: 1; transform: scale(1); border-color: rgb(16 185 129 / 0.6); }
+  35% { opacity: 1; transform: scale(1.01); border-color: rgb(16 185 129 / 0.8); }
+  100% { opacity: 0; transform: scale(0.96) translateY(-6px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast-in, .card-completing { animation-duration: 1ms; }
 }
