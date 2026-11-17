@@ -157,7 +157,7 @@ export function taskFromRow(row, local) {
   return reattachLocalBlobs(fromCloud, local);
 }
 
-function vaultFromRow(row, local) {
+export function vaultFromRow(row, local) {
   const cloudTs = rowTimestamp(row);
   return {
     ...stripLocalOnly(row.metadata || {}),
@@ -168,7 +168,8 @@ function vaultFromRow(row, local) {
     size: row.size,
     driveFileId: row.drive_file_id,
     sourceTask: row.source_task,
-    url: local?.url || '',
+    // Files come back without a URL (their content is in Drive); web links keep theirs
+    url: row.metadata?.webUrl || local?.url || '',
     createdAt: local?.createdAt || row.metadata?.createdAt || new Date(row.created_at || Date.now()).getTime(),
     updatedAt: cloudTs,
     _syncedAt: cloudTs,
@@ -187,7 +188,7 @@ function taskRow(task, user, ts) {
   };
 }
 
-function vaultRow(asset, user, driveFileId, ts) {
+export function vaultRow(asset, user, driveFileId, ts) {
   const { url, ...metadataWithoutLargeBlob } = stripLocalOnly(asset);
   return {
     id: asset.id,
@@ -198,7 +199,12 @@ function vaultRow(asset, user, driveFileId, ts) {
     size: asset.size || '',
     drive_file_id: driveFileId || null,
     source_task: asset.sourceTask || '',
-    metadata: { ...metadataWithoutLargeBlob, driveFileId: driveFileId || null },
+    metadata: {
+      ...metadataWithoutLargeBlob,
+      driveFileId: driveFileId || null,
+      // A web link (Vault "Links") is just its address: keep it in the cloud copy
+      ...(typeof url === 'string' && /^https?:\/\//i.test(url) ? { webUrl: url } : {}),
+    },
     updated_at: new Date(ts).toISOString(),
   };
 }

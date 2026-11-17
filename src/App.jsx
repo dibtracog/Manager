@@ -22,6 +22,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Link2Off,
+  Link2,
   Pencil,
   List,
   FileText,
@@ -104,6 +105,8 @@ import { SwipeableCard } from './components/SwipeableCard.jsx';
 import { AudioPlayer } from './components/AudioPlayer.jsx';
 import { ConfirmDeleteButton } from './components/ConfirmDeleteButton.jsx';
 import MicHelpDialog from './components/MicHelpDialog.jsx';
+import { LinkForm, LinkRow, LinkChip, LinkDialog, LinkFavicon } from './components/Links.jsx';
+import { makeLink, linkToVaultAsset, isLinkAsset, looksLikeLink, linkHost } from './lib/links.js';
 import { classifyMicError, getMicPermissionState } from './lib/micPermission.js';
 import { NotesPreview } from './components/NotesPreview.jsx';
 import { AutoGrowTextarea } from './components/AutoGrowTextarea.jsx';
@@ -174,7 +177,7 @@ function readCaptureDraft() {
 function writeCaptureDraft(draft) {
   try {
     const empty = !draft.inputText && !draft.descriptionText && !draft.subtasksDraft?.length &&
-      !draft.newSubtaskInput && !draft.videoLinkDraft;
+      !draft.newSubtaskInput && !draft.videoLinkDraft && !draft.linksDraft?.length;
     if (empty) localStorage.removeItem(CAPTURE_DRAFT_KEY);
     else localStorage.setItem(CAPTURE_DRAFT_KEY, JSON.stringify(draft));
   } catch { /* storage unavailable: nothing to restore later */ }
@@ -207,12 +210,21 @@ export default function App() {
   const [imagesDraft, setImagesDraft] = useState([]);
   const [docsDraft, setDocsDraft] = useState([]);
   const [videoLinkDraft, setVideoLinkDraft] = useState(savedDraft.videoLinkDraft || '');
+  const [linksDraft, setLinksDraft] = useState(Array.isArray(savedDraft.linksDraft) ? savedDraft.linksDraft : []);
+  const [showLinkForm, setShowLinkForm] = useState(false);
   const [showAdvancedInputs, setShowAdvancedInputs] = useState(
     Boolean(savedDraft.descriptionText || savedDraft.subtasksDraft?.length || savedDraft.newSubtaskInput || savedDraft.videoLinkDraft)
   );
   useEffect(() => {
-    writeCaptureDraft({ inputText, descriptionText, subtasksDraft, newSubtaskInput, videoLinkDraft });
-  }, [inputText, descriptionText, subtasksDraft, newSubtaskInput, videoLinkDraft]);
+    writeCaptureDraft({ inputText, descriptionText, subtasksDraft, newSubtaskInput, videoLinkDraft, linksDraft });
+  }, [inputText, descriptionText, subtasksDraft, newSubtaskInput, videoLinkDraft, linksDraft]);
+  /** Adds a link to the capture draft; false if the address isn't usable. */
+  const addDraftLink = (input) => {
+    const link = makeLink(input, () => newId('link'));
+    if (!link) return false;
+    setLinksDraft(prev => (prev.some(l => l.url === link.url) ? prev : [...prev, link]));
+    return true;
+  };
 
   // Append mode state
   const [appendTaskId, setAppendTaskId] = useState('');
@@ -272,6 +284,10 @@ export default function App() {
   const [isAddingPhase, setIsAddingPhase] = useState(false);
   const [newPhaseName, setNewPhaseName] = useState('');
   const [isVaultPickerOpen, setIsVaultPickerOpen] = useState(false);
+  const [showTaskLinkForm, setShowTaskLinkForm] = useState(false); // Workstation "Add link" form
+  useEffect(() => setShowTaskLinkForm(false), [selectedTaskId]);
+  const [vaultLinkDialog, setVaultLinkDialog] = useState(null); // null | { mode: 'add' } | { mode: 'edit', item }
+  const closeVaultLinkDialog = useCallback(() => setVaultLinkDialog(null), []);
   const [viewerDoc, setViewerDoc] = useState(null);
 
   // Dynamic Floating Studio Window item (PDFs, docs, images, videos)
@@ -283,6 +299,8 @@ export default function App() {
 
   // Vault Assets state (IndexedDB persistent vault store)
   const [vaultAssets, setVaultAssets] = useState([]);
+  const vaultAssetsRef = useRef(vaultAssets);
+  vaultAssetsRef.current = vaultAssets;
 
   // Vault specific filter, search and action states
   const [vaultSearchQuery, setVaultSearchQuery] = useState('');
@@ -880,6 +898,58 @@ export default function App() {
     toast.success(`Voice memo added to "${task.title}"`);
   };
 
+  // ── Web links (task.links + Vault entries with the same id) ──
+  /** Adds a link to a task and the Vault. Returns the link, or null if the URL is unusable. */
+  const addLinkToTask = async (taskId, input) => {
+    const task = tasksRef.current.find(t => t.id === taskId);
+    const link = task && makeLink(input, () => newId('link'));
+    if (!link) return null;
+    if ((task.links || []).some(l => l.url === link.url)) {
+      toast.info(`"${task.title}" already has that link.`);
+      return null;
+    }
+    commitTask(taskId, t => ({ ...t, links: [...(t.links || []), link], lastInteractedAt: Date.now() }));
+    await registerAssetToVault(linkToVaultAsset(link), task.title);
+    return link;
+  };
+
+  /** Saves a link straight into the Vault (not attached to any task). */
+  const addLinkToVault = async (input) => {
+    const link = makeLink(input, () => newId('link'));
+    if (!link) return null;
+    const existing = vaultAssetsRef.current.find(v => isLinkAsset(v) && v.url === link.url);
+    if (existing) {
+      toast.info(`"${existing.name}" is already in the Vault.`);
+      return null;
+    }
+    await registerAssetToVault(linkToVaultAsset(link), 'Vault Direct');
+    return link;
+  };
+
+  /** Renames / re-points a link in the Vault and on every task that has it. */
+  const updateLinkEverywhere = async (linkId, { url, name }) => {
+    const clean = makeLink({ url, name, id: linkId }, () => linkId);
+    if (!clean) return;
+    const patch = { name: clean.name, url: clean.url };
+    commitTasks(t => (
+      (t.links || []).some(l => l.id === linkId)
+        ? { ...t, links: t.links.map(l => (l.id === linkId ? { ...l, ...patch } : l)), lastInteractedAt: Date.now() }
+        : t
+    ));
+    const vaultItem = vaultAssetsRef.current.find(v => v.id === linkId);
+    if (vaultItem) {
+      const updated = { ...vaultItem, ...patch, updatedAt: Date.now() };
+      await saveVaultAssetToDB(updated);
+      setVaultAssets(prev => prev.map(v => (v.id === linkId ? updated : v)));
+      if (userRef.current) syncSingleVaultUpsert(updated, userRef.current);
+    }
+  };
+
+  /** Takes a link off a task; it stays in the Vault. */
+  const removeLinkFromTask = (taskId, linkId) => {
+    commitTask(taskId, t => ({ ...t, links: (t.links || []).filter(l => l.id !== linkId), lastInteractedAt: Date.now() }));
+  };
+
   // ── Attachments that live in Google Drive until opened ──
   // Task attachments and Vault entries share ids, so a file downloaded once
   // (into the Vault record) serves every place it's attached.
@@ -928,6 +998,11 @@ export default function App() {
 
   /** Opens an attachment in the floating viewer, downloading it first if needed. */
   const openInStudio = async (item) => {
+    // Web links open in the browser (a new tab, or the browser app when installed)
+    if (isLinkAsset(item)) {
+      if (item.url) window.open(item.url, '_blank', 'noopener,noreferrer');
+      return;
+    }
     const url = await ensureAssetUrl(item);
     if (url) setStudioItem({ ...item, url });
   };
@@ -991,7 +1066,10 @@ export default function App() {
   const getAssetLinkedTasks = (asset, list = tasks) => {
     const targetId = asset.id;
     const targetUrl = asset.url;
+    const linkOnly = isLinkAsset(asset); // a saved link only counts where it's attached as a link
     return list.filter(t => {
+      const hasLink = (t.links || []).some(l => (targetId && l.id === targetId) || (targetUrl && l.url === targetUrl));
+      if (linkOnly) return hasLink;
       const hasDoc = (t.documents || []).some(d => (targetId && d.id === targetId) || (targetUrl && d.url === targetUrl));
       const hasImg = (t.images || []).some(im => (targetId && im.id === targetId) || (targetUrl && im.url === targetUrl));
       const hasAud = (t.audios || []).some(a => (targetId && a.id === targetId) || (targetUrl && a.url === targetUrl)) || (targetUrl && t.audioUrl === targetUrl);
@@ -1000,10 +1078,27 @@ export default function App() {
     });
   };
 
-  // Unified Vault asset collections combining persistent vaultAssets with any task references
+  // Unified Vault asset collections combining persistent vaultAssets with any task references.
+  // Saved web links are their own category and never count as files.
+  const mediaVaultAssets = useMemo(() => (vaultAssets || []).filter(v => !isLinkAsset(v)), [vaultAssets]);
+
+  const allVaultLinks = useMemo(() => {
+    const linkMap = new Map();
+    (vaultAssets || []).filter(isLinkAsset).forEach(l => {
+      linkMap.set(l.id || l.url, { ...l, category: 'link', isLink: true });
+    });
+    tasks.forEach(t => {
+      (t.links || []).forEach(l => {
+        const key = l.id || l.url;
+        if (!linkMap.has(key)) linkMap.set(key, { ...l, category: 'link', isLink: true, sourceTask: t.title, taskId: t.id });
+      });
+    });
+    return Array.from(linkMap.values());
+  }, [vaultAssets, tasks]);
+
   const allVaultAudios = useMemo(() => {
     const audioMap = new Map();
-    (vaultAssets || []).filter(v => 
+    mediaVaultAssets.filter(v =>
       v.category === 'audio' || 
       v.type === 'audio' || 
       v.type?.includes('audio') || 
@@ -1024,11 +1119,11 @@ export default function App() {
       });
     });
     return Array.from(audioMap.values());
-  }, [vaultAssets, tasks]);
+  }, [mediaVaultAssets, tasks]);
 
   const allVaultImages = useMemo(() => {
     const imgMap = new Map();
-    (vaultAssets || []).filter(v => 
+    mediaVaultAssets.filter(v =>
       v.category === 'image' || 
       v.type === 'image' || 
       v.type?.includes('image') || 
@@ -1046,11 +1141,11 @@ export default function App() {
       });
     });
     return Array.from(imgMap.values());
-  }, [vaultAssets, tasks]);
+  }, [mediaVaultAssets, tasks]);
 
   const allVaultVideos = useMemo(() => {
     const videoMap = new Map();
-    (vaultAssets || []).filter(v => 
+    mediaVaultAssets.filter(v =>
       v.category === 'video' || 
       v.type === 'video' || 
       v.type?.includes('video') || 
@@ -1083,11 +1178,11 @@ export default function App() {
       });
     });
     return Array.from(videoMap.values());
-  }, [vaultAssets, tasks]);
+  }, [mediaVaultAssets, tasks]);
 
   const allVaultDocs = useMemo(() => {
     const docMap = new Map();
-    (vaultAssets || []).filter(v => {
+    mediaVaultAssets.filter(v => {
       const isAudio = v.category === 'audio' || v.type === 'audio' || v.type?.includes('audio') || v.isAudio || v.duration !== undefined || v.name?.includes('Voice Memo') || /\.(mp3|wav|ogg|m4a|weba|aac|flac)$/i.test(v.name || '');
       const isImage = v.category === 'image' || v.type === 'image' || v.type?.includes('image') || /\.(png|jpe?g|webp|gif|svg|bmp|ico|tiff)$/i.test(v.name || '') || v.url?.startsWith('data:image/');
       const isVideo = v.category === 'video' || v.type === 'video' || v.type?.includes('video') || v.isVideo || /\.(mp4|mov|avi|mkv)$/i.test(v.name || '');
@@ -1104,26 +1199,28 @@ export default function App() {
       });
     });
     return Array.from(docMap.values());
-  }, [vaultAssets, tasks]);
+  }, [mediaVaultAssets, tasks]);
 
-  // Unified list of all assets across all 4 categories with linked task metadata
+  // Unified list of all assets across all categories with linked task metadata
   const allVaultUnified = useMemo(() => {
     const all = [
       ...allVaultDocs,
       ...allVaultAudios,
       ...allVaultImages,
-      ...allVaultVideos
+      ...allVaultVideos,
+      ...allVaultLinks
     ];
     return all.map(item => {
       const linked = getAssetLinkedTasks(item);
       return {
         ...item,
         linkedTasks: linked,
-        // Files of tasks in "Recently deleted" still count as used, so a restore gets them back
-        isUnlinked: linked.length === 0 && getAssetLinkedTasks(item, deletedTasks).length === 0
+        // Files of tasks in "Recently deleted" still count as used, so a restore gets them back.
+        // Saved links are bookmarks that take no space: never "clutter" to clean up.
+        isUnlinked: item.category !== 'link' && linked.length === 0 && getAssetLinkedTasks(item, deletedTasks).length === 0
       };
     });
-  }, [allVaultDocs, allVaultAudios, allVaultImages, allVaultVideos, tasks, deletedTasks]);
+  }, [allVaultDocs, allVaultAudios, allVaultImages, allVaultVideos, allVaultLinks, tasks, deletedTasks]);
 
   // Filtered & Sorted Vault Items based on user selections
   const filteredAndSortedVaultItems = useMemo(() => {
@@ -1137,14 +1234,17 @@ export default function App() {
       result = result.filter(item => item.category === 'image');
     } else if (vaultCategoryFilter === 'videos') {
       result = result.filter(item => item.category === 'video');
+    } else if (vaultCategoryFilter === 'links') {
+      result = result.filter(item => item.category === 'link');
     } else if (vaultCategoryFilter === 'unlinked') {
       result = result.filter(item => item.isUnlinked);
     }
 
     if (vaultSearchQuery.trim()) {
       const q = vaultSearchQuery.toLowerCase();
-      result = result.filter(item => 
+      result = result.filter(item =>
         (item.name || '').toLowerCase().includes(q) ||
+        (item.category === 'link' && (item.url || '').toLowerCase().includes(q)) ||
         (item.sourceTask || '').toLowerCase().includes(q) ||
         item.linkedTasks?.some(t => t.title.toLowerCase().includes(q))
       );
@@ -1172,9 +1272,16 @@ export default function App() {
     if (!targetTask) return;
 
     let updated = { ...targetTask, lastInteractedAt: Date.now() };
-    const cat = asset.category || (asset.isAudio ? 'audio' : asset.type?.includes('image') ? 'image' : asset.type?.includes('video') ? 'video' : 'document');
+    const cat = isLinkAsset(asset) ? 'link' : asset.category || (asset.isAudio ? 'audio' : asset.type?.includes('image') ? 'image' : asset.type?.includes('video') ? 'video' : 'document');
 
-    if (cat === 'audio' || asset.isAudio || asset.duration !== undefined) {
+    if (cat === 'link') {
+      if ((targetTask.links || []).some(l => l.id === asset.id || l.url === asset.url)) {
+        toast.info(`"${targetTask.title}" already has that link.`);
+        setLinkingAsset(null);
+        return;
+      }
+      updated.links = [...(targetTask.links || []), { id: asset.id || newId('link'), name: asset.name, url: asset.url, createdAt: Date.now() }];
+    } else if (cat === 'audio' || asset.isAudio || asset.duration !== undefined) {
       const curAudios = (targetTask.audios && targetTask.audios.length > 0)
         ? targetTask.audios
         : (targetTask.audioUrl ? [{ id: 'audio-legacy-' + targetTask.id, name: 'Voice Memo', url: targetTask.audioUrl, duration: targetTask.audioDuration || 1, createdAt: Date.now() }] : []);
@@ -1279,6 +1386,12 @@ export default function App() {
         updatedTask.images = filteredImgs;
       }
 
+      // A saved link only removes itself from tasks' links (not a video with the same address)
+      if (isLinkAsset(asset)) {
+        const filteredLinks = (t.links || []).filter(l => (targetId ? l.id !== targetId : l.url !== targetUrl));
+        return filteredLinks.length !== (t.links || []).length ? { ...t, links: filteredLinks } : t;
+      }
+
       const filteredVideos = (t.videos || []).filter(v => (targetId ? v.id !== targetId : v.url !== targetUrl));
       if (filteredVideos.length !== (t.videos || []).length || t.videoLink === targetUrl) {
         changed = true;
@@ -1320,10 +1433,18 @@ export default function App() {
         .filter(item => item.kind === 'file')
         .map(item => item.getAsFile())
         .filter(Boolean);
-      if (!files.length) return;
-      // Pasting text into a field (e.g. from Word, which also puts an image on the clipboard) stays text
       const el = e.target;
       const inField = el?.closest?.('input, textarea, [contenteditable="true"]');
+      if (!files.length) {
+        // A copied web address pasted outside a text field becomes a link
+        const text = data.getData('text/plain');
+        if (!inField && looksLikeLink(text)) {
+          e.preventDefault();
+          dropHandlersRef.current.handleLink?.(text.trim());
+        }
+        return;
+      }
+      // Pasting text into a field (e.g. from Word, which also puts an image on the clipboard) stays text
       if (inField && data.types?.includes('text/plain')) return;
       e.preventDefault();
       const d = new Date();
@@ -1457,6 +1578,25 @@ export default function App() {
     if (tab !== 'feed') toast.info(parsed.length === 1 ? 'Added to a new task in the capture box' : `Added ${parsed.length} files to a new task in the capture box`);
     focusCapture();
   };
+  // A pasted web address: same destinations as files (open task / Vault / capture box)
+  dropHandlersRef.current.handleLink = async (url) => {
+    const tab = dropTargetRef.current.activeTab;
+    if (tab === 'vault') {
+      const link = await addLinkToVault({ url });
+      if (link) toast.success(`Saved "${link.name}" in the Vault`);
+      return;
+    }
+    const openTask = tab === 'workstation' && tasksRef.current.find(t => t.id === selectedTaskIdRef.current && !t.deletedAt);
+    if (openTask) {
+      const link = await addLinkToTask(openTask.id, { url });
+      if (link) toast.success(`Added "${link.name}" to "${openTask.title}". Use the pencil to rename it.`);
+      return;
+    }
+    if (addDraftLink({ url })) {
+      if (tab !== 'feed') toast.info('Link added to a new task in the capture box');
+      focusCapture();
+    }
+  };
 
   // Image Upload handler (supports Ctrl+LMB multiple files)
   const handleImageUpload = async (e) => {
@@ -1491,7 +1631,7 @@ export default function App() {
 
   // Submit / Add Task or Append
   const handleCreateTask = async () => {
-    if (!inputText.trim() && !audioDraft && imagesDraft.length === 0 && docsDraft.length === 0 && !videoLinkDraft.trim()) {
+    if (!inputText.trim() && !audioDraft && imagesDraft.length === 0 && docsDraft.length === 0 && !videoLinkDraft.trim() && linksDraft.length === 0) {
       return;
     }
 
@@ -1523,6 +1663,7 @@ export default function App() {
           images: [...(target.images || []), ...imagesDraft],
           documents: [...(target.documents || []), ...docsDraft],
           videoLink: videoLinkDraft.trim() || target.videoLink,
+          links: [...(target.links || []), ...linksDraft.filter(l => !(target.links || []).some(x => x.url === l.url))],
           audios: appendedAudios,
           audioUrl: appendedAudios[0]?.url || null,
           audioDuration: appendedAudios[0]?.duration || 0
@@ -1540,6 +1681,9 @@ export default function App() {
         for (const doc of docsDraft) await registerAssetToVault(doc, target.title);
         for (const img of imagesDraft) await registerAssetToVault(img, target.title);
         if (newMemo) await registerAssetToVault(newMemo, target.title);
+        for (const link of updated.links.filter(l => linksDraft.some(d => d.id === l.id))) {
+          await registerAssetToVault(linkToVaultAsset(link), target.title);
+        }
 
         resetInputs();
         return;
@@ -1569,6 +1713,7 @@ export default function App() {
       images: imagesDraft,
       documents: docsDraft,
       videoLink: videoLinkDraft.trim(),
+      links: linksDraft,
       audioUrl: audioDraft ? audioDraft.url : null,
       audioDuration: audioDraft ? audioDraft.duration : 0,
       audios: newAudios,
@@ -1581,6 +1726,7 @@ export default function App() {
     for (const doc of docsDraft) await registerAssetToVault(doc, newTask.title);
     for (const img of imagesDraft) await registerAssetToVault(img, newTask.title);
     for (const aud of newAudios) await registerAssetToVault(aud, newTask.title);
+    for (const link of linksDraft) await registerAssetToVault(linkToVaultAsset(link), newTask.title);
 
     resetInputs();
   };
@@ -1593,6 +1739,8 @@ export default function App() {
     setImagesDraft([]);
     setDocsDraft([]);
     setVideoLinkDraft('');
+    setLinksDraft([]);
+    setShowLinkForm(false);
     setAudioDraft(null);
     setAppendTaskId('');
     setShowAppendPicker(false);
@@ -2579,9 +2727,28 @@ export default function App() {
                   </div>
                 )}
 
+                {/* Add a link to the draft */}
+                {showLinkForm && (
+                  <div className="p-3 rounded-xl border border-neutral-800 bg-neutral-950/60">
+                    <LinkForm
+                      onSubmit={(link) => {
+                        if (addDraftLink(link)) setShowLinkForm(false);
+                      }}
+                      onCancel={() => setShowLinkForm(false)}
+                    />
+                  </div>
+                )}
+
                 {/* Draft Attachments Preview */}
-                {(imagesDraft.length > 0 || docsDraft.length > 0 || audioDraft) && (
+                {(imagesDraft.length > 0 || docsDraft.length > 0 || audioDraft || linksDraft.length > 0) && (
                   <div className="flex flex-wrap gap-2 pt-1">
+                    {linksDraft.map(link => (
+                      <LinkChip
+                        key={link.id}
+                        link={link}
+                        onRemove={() => setLinksDraft(prev => prev.filter(l => l.id !== link.id))}
+                      />
+                    ))}
                     {audioDraft && (
                       <div className="flex items-center gap-2 bg-neutral-900 border border-neutral-800 px-3 py-1.5 rounded-xl text-xs text-white">
                         <Mic size={14} className="text-neutral-400" />
@@ -2645,7 +2812,7 @@ export default function App() {
 
                 {/* Input Action Toolbar */}
                 <div className="flex items-center justify-between gap-2 pt-1">
-                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
+                  <div className="flex items-center gap-1 sm:gap-2 flex-wrap min-w-0">
                     
                     {/* Voice Memo Button */}
                     <button 
@@ -2697,10 +2864,26 @@ export default function App() {
                       type="file" 
                       ref={docInputRef} 
                       onChange={handleDocUpload} 
-                      accept=".pdf,.doc,.docx,.txt" 
-                      multiple 
-                      className="hidden" 
+                      accept=".pdf,.doc,.docx,.txt"
+                      multiple
+                      className="hidden"
                     />
+
+                    {/* Web link */}
+                    <button
+                      onClick={() => setShowLinkForm(v => !v)}
+                      title="Attach a web link"
+                      aria-label="Attach link"
+                      aria-pressed={showLinkForm}
+                      className={`h-9 min-w-9 flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-xs font-medium border transition ${
+                        showLinkForm
+                          ? 'bg-neutral-800 text-white border-neutral-700'
+                          : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
+                      }`}
+                    >
+                      <Link2 size={15} />
+                      <span className="hidden sm:inline">Link</span>
+                    </button>
 
                     {/* Details / Subtask expander */}
                     <button 
@@ -2765,8 +2948,8 @@ export default function App() {
                   {/* Centered, Premium Add Button */}
                   <button 
                     onClick={handleCreateTask}
-                    disabled={!inputText.trim() && !audioDraft && imagesDraft.length === 0 && docsDraft.length === 0 && !videoLinkDraft.trim()}
-                    className="h-9 shrink-0 px-4 sm:px-5 bg-white text-black font-semibold text-sm rounded-xl hover:bg-neutral-200 active:scale-95 transition-all flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:active:scale-100 disabled:hover:bg-white disabled:cursor-default"
+                    disabled={!inputText.trim() && !audioDraft && imagesDraft.length === 0 && docsDraft.length === 0 && !videoLinkDraft.trim() && linksDraft.length === 0}
+                    className="h-9 shrink-0 px-3.5 sm:px-5 bg-white text-black font-semibold text-sm rounded-xl hover:bg-neutral-200 active:scale-95 transition-all flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:active:scale-100 disabled:hover:bg-white disabled:cursor-default"
                   >
                     <Plus size={16} />
                     <span>{appendTaskId ? "Append" : "Add"}</span>
@@ -2877,6 +3060,13 @@ export default function App() {
                               <CloudFilePlaceholder key={img.id || idx} name={img.name} onOpen={open} className={`w-full ${task.images.length === 1 ? 'aspect-[16/10]' : 'aspect-square'}`} />
                             );
                           })}
+                        </div>
+                      )}
+
+                      {/* Links: open straight in the browser */}
+                      {task.links?.length > 0 && (
+                        <div className="flex items-center gap-2 mt-3 flex-wrap">
+                          {task.links.map(link => <LinkChip key={link.id || link.url} link={link} />)}
                         </div>
                       )}
 
@@ -3191,6 +3381,7 @@ export default function App() {
                                 {t.audioUrl && <span>• Voice</span>}
                                 {t.images?.length > 0 && <span>• Image</span>}
                                 {t.documents?.length > 0 && <span>• Doc</span>}
+                                {t.links?.length > 0 && <span>• Link</span>}
                               </div>
                             </div>
                           </div>
@@ -3857,6 +4048,60 @@ export default function App() {
                           </button>
                         </div>
 
+                        {/* Links: open in the browser; named, and kept in the Vault too */}
+                        <div className="flex flex-col gap-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[13px] font-medium text-neutral-300">Links <span className="text-neutral-600 tabular-nums">{current.links?.length || ''}</span></span>
+                            {!showTaskLinkForm && (
+                              <button
+                                type="button"
+                                onClick={() => setShowTaskLinkForm(true)}
+                                className="h-8 -mr-1.5 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-900 transition"
+                              >
+                                <Plus size={13} /> Add link
+                              </button>
+                            )}
+                          </div>
+
+                          {showTaskLinkForm && (
+                            <div className="p-3 rounded-xl border border-neutral-700 bg-black">
+                              <LinkForm
+                                onSubmit={async (input) => {
+                                  const link = await addLinkToTask(current.id, input);
+                                  if (link) setShowTaskLinkForm(false);
+                                }}
+                                onCancel={() => setShowTaskLinkForm(false)}
+                              />
+                            </div>
+                          )}
+
+                          {current.links?.length > 0 ? (
+                            <div className="flex flex-col gap-1.5">
+                              {current.links.map(link => (
+                                <LinkRow
+                                  key={link.id || link.url}
+                                  link={link}
+                                  onSave={(next) => updateLinkEverywhere(link.id, next)}
+                                  onRemove={() => {
+                                    removeLinkFromTask(current.id, link.id);
+                                    toast.info(`Removed "${link.name}" from this task. It's still in the Vault.`, {
+                                      action: { label: 'Undo', onClick: () => commitTask(current.id, t => ({ ...t, links: [...(t.links || []), link] })) },
+                                    });
+                                  }}
+                                />
+                              ))}
+                            </div>
+                          ) : !showTaskLinkForm && (
+                            <button
+                              type="button"
+                              onClick={() => setShowTaskLinkForm(true)}
+                              className="h-11 rounded-xl border border-dashed border-neutral-800 hover:border-neutral-600 text-xs text-neutral-500 hover:text-neutral-300 flex items-center justify-center gap-2 transition"
+                            >
+                              <Link2 size={14} /> Add a website, doc or video link
+                            </button>
+                          )}
+                        </div>
+
                         {/* Normalized taskAudios list */}
                         {(() => {
                           const taskAudios = (current.audios && current.audios.length > 0)
@@ -4353,6 +4598,14 @@ export default function App() {
                   </button>
                 )}
                 <button
+                  onClick={() => setVaultLinkDialog({ mode: 'add' })}
+                  className="h-9 px-3 border border-neutral-800 hover:border-neutral-600 hover:bg-neutral-900 rounded-xl text-[13px] font-medium text-neutral-200 hover:text-white transition flex items-center gap-2"
+                  title="Save a web link in the Vault"
+                >
+                  <Link2 size={15} />
+                  <span>Link</span>
+                </button>
+                <button
                   onClick={() => vaultDirectUploadInputRef.current?.click()}
                   className="h-9 px-3.5 bg-white hover:bg-neutral-200 rounded-xl text-[13px] font-semibold text-black transition flex items-center gap-2"
                   title="Upload documents, images or other files into the Vault (or drop them anywhere)"
@@ -4371,6 +4624,7 @@ export default function App() {
                 { key: 'audio', label: 'Voice memos', count: allVaultAudios.length, icon: Volume2 },
                 { key: 'images', label: 'Images', count: allVaultImages.length, icon: ImageIcon },
                 { key: 'videos', label: 'Videos', count: allVaultVideos.length, icon: Video },
+                { key: 'links', label: 'Links', count: allVaultLinks.length, icon: Link2 },
                 ...(unlinkedVaultCount > 0 ? [{ key: 'unlinked', label: 'Not in any task', count: unlinkedVaultCount, icon: Link2Off, warn: true }] : []),
               ].map(({ key, label, count, icon: Icon, warn }) => {
                 const on = vaultCategoryFilter === key;
@@ -4474,6 +4728,7 @@ export default function App() {
                       onPreview={() => openInStudio(item)}
                       onDelete={() => handleDeleteVaultAsset(item, item.category)}
                       onLinkToTask={() => setLinkingAsset(item)}
+                      onEdit={item.category === 'link' ? () => setVaultLinkDialog({ mode: 'edit', item }) : undefined}
                       onJumpToTask={handleJumpToTask}
                     />
                   ))}
@@ -4487,6 +4742,7 @@ export default function App() {
                       onPreview={() => openInStudio(item)}
                       onDelete={() => handleDeleteVaultAsset(item, item.category)}
                       onLinkToTask={() => setLinkingAsset(item)}
+                      onEdit={item.category === 'link' ? () => setVaultLinkDialog({ mode: 'edit', item }) : undefined}
                       onJumpToTask={handleJumpToTask}
                     />
                   ))}
@@ -4584,6 +4840,36 @@ export default function App() {
             {/* Vault items list */}
             <div className="flex-1 overflow-y-auto space-y-4 max-h-[460px] pr-1">
               
+              {/* Links in Vault */}
+              {allVaultLinks.length > 0 && (
+                <div className="pb-2 border-b border-neutral-900">
+                  <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Links ({allVaultLinks.length})</span>
+                  <div className="space-y-1.5">
+                    {allVaultLinks.map((link, idx) => {
+                      const attached = (tasks.find(t => t.id === selectedTaskId)?.links || []).some(l => l.id === link.id || l.url === link.url);
+                      return (
+                        <button
+                          key={link.id || idx}
+                          disabled={attached}
+                          onClick={() => {
+                            if (selectedTaskId) handleLinkAssetToTask(link, selectedTaskId);
+                            setIsVaultPickerOpen(false);
+                          }}
+                          className="w-full text-left p-2.5 bg-black border border-neutral-800 hover:border-neutral-600 rounded-xl flex items-center justify-between text-xs transition group disabled:opacity-50 disabled:hover:border-neutral-800 disabled:cursor-default"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <LinkFavicon url={link.url} size={14} />
+                            <span className="font-medium text-white truncate">{link.name || linkHost(link.url)}</span>
+                            <span className="text-[10px] text-neutral-500 truncate">{linkHost(link.url)}</span>
+                          </div>
+                          <span className="text-xs text-neutral-400 group-hover:text-white font-medium shrink-0 ml-2 transition">{attached ? 'Attached' : 'Attach'}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Documents in Vault */}
               <div>
                 <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider block mb-2">Documents & PDFs ({allVaultDocs.length})</span>
@@ -4947,6 +5233,28 @@ export default function App() {
       )}
 
       <MicHelpDialog problem={micProblem} onClose={closeMicHelp} />
+
+      <LinkDialog
+        open={Boolean(vaultLinkDialog)}
+        title={vaultLinkDialog?.mode === 'edit' ? 'Edit link' : 'Save a link in the Vault'}
+        initial={vaultLinkDialog?.mode === 'edit' ? vaultLinkDialog.item : undefined}
+        submitLabel={vaultLinkDialog?.mode === 'edit' ? 'Save' : 'Save link'}
+        onClose={closeVaultLinkDialog}
+        onSubmit={async (input) => {
+          if (vaultLinkDialog?.mode === 'edit') {
+            const item = vaultLinkDialog.item;
+            const inVault = vaultAssetsRef.current.some(v => v.id === item.id);
+            await updateLinkEverywhere(item.id, input);
+            // A link that was only on a task becomes a Vault entry when edited here
+            const saved = !inVault && makeLink({ ...input, id: item.id }, () => item.id);
+            if (saved) await registerAssetToVault(linkToVaultAsset({ ...saved, createdAt: item.createdAt || saved.createdAt }), item.sourceTask || '');
+            closeVaultLinkDialog();
+          } else if (await addLinkToVault(input)) {
+            closeVaultLinkDialog();
+            toast.success('Link saved in the Vault.');
+          }
+        }}
+      />
 
       {/* ── Keyboard shortcuts help ── */}
       {showShortcuts && (

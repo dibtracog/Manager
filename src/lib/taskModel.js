@@ -314,6 +314,7 @@ export function mergeTasks(target, source, now = Date.now()) {
     images: concatUnique(target.images, source.images),
     documents: concatUnique(target.documents, source.documents),
     videos: concatUnique(target.videos, source.videos),
+    links: concatUnique(target.links, source.links),
     videoLink: target.videoLink || source.videoLink || '',
     tags: [...new Set([...(target.tags || []), ...(source.tags || [])])],
     downvotes: Math.min(target.downvotes || 0, source.downvotes || 0),
