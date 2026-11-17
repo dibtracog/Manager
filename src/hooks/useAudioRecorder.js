@@ -81,9 +81,15 @@ export function useAudioRecorder({ onRecorded, onError, canvasRef } = {}) {
   const start = async () => {
     if (recorderRef.current) return;
     try {
+      if (typeof window !== 'undefined' && window.isSecureContext === false) {
+        throw Object.assign(new Error('The microphone needs a secure (https) page.'), { name: 'InsecureContextError' });
+      }
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        throw Object.assign(new Error('Audio recording is not supported in this browser.'), { name: 'UnsupportedError' });
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream; // released in catch if MediaRecorder fails
       const recorder = new MediaRecorder(stream);
-      streamRef.current = stream;
       recorderRef.current = recorder;
       chunksRef.current = [];
       discardRef.current = false;

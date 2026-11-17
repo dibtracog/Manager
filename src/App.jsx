@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo, lazy, Suspense } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback, lazy, Suspense } from 'react';
 import {
   Plus,
   Mic,
@@ -103,6 +103,8 @@ import { SnoozeMenu, formatSnoozeUntil } from './components/SnoozeMenu.jsx';
 import { SwipeableCard } from './components/SwipeableCard.jsx';
 import { AudioPlayer } from './components/AudioPlayer.jsx';
 import { ConfirmDeleteButton } from './components/ConfirmDeleteButton.jsx';
+import MicHelpDialog from './components/MicHelpDialog.jsx';
+import { classifyMicError, getMicPermissionState } from './lib/micPermission.js';
 import { NotesPreview } from './components/NotesPreview.jsx';
 import { AutoGrowTextarea } from './components/AutoGrowTextarea.jsx';
 import { YouTubeEmbed } from './components/YouTubeEmbed.jsx';
@@ -235,11 +237,21 @@ export default function App() {
       if (target) attachVoiceMemo(target, url, duration);
       else setAudioDraft({ url, duration });
     },
-    onError: () => {
+    onError: (err) => {
+      const target = recordTargetRef.current;
       recordTargetRef.current = null;
-      toast.error('Microphone access is required to record voice notes.');
+      setMicProblem({
+        kind: classifyMicError(err),
+        retry: () => {
+          recordTargetRef.current = target;
+          startRecording();
+        },
+      });
     },
   });
+  // Why recording couldn't start (blocked / no mic / in use), with fix-it steps
+  const [micProblem, setMicProblem] = useState(null);
+  const closeMicHelp = useCallback(() => setMicProblem(null), []);
 
   // Directory Search and Filter state
   const [directorySearch, setDirectorySearch] = useState('');
@@ -295,7 +307,7 @@ export default function App() {
       isAudio: true,
       createdAt: Date.now()
     }, 'Vault Direct'),
-    onError: () => toast.error('Microphone permission denied or not available.'),
+    onError: (err) => setMicProblem({ kind: classifyMicError(err), retry: () => startVaultAudioRecord() }),
   });
   const vaultDirectUploadInputRef = useRef(null);
 
@@ -1360,7 +1372,16 @@ export default function App() {
       focusCapture();
     } else if (action === 'voice') {
       setActiveTab('feed');
-      startRecording();
+      // Only start straight away when the mic is already allowed: a pop-up the
+      // app opens by itself at launch is easy to dismiss, and after a few
+      // dismissals Chrome stops showing it. Otherwise wait for a tap.
+      getMicPermissionState().then(state => {
+        if (state === 'granted') startRecording();
+        else toast.info('Ready to record a voice note.', {
+          action: { label: 'Record', onClick: () => startRecording() },
+          duration: 10000,
+        });
+      });
     }
   }, []);
 
@@ -4924,6 +4945,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <MicHelpDialog problem={micProblem} onClose={closeMicHelp} />
 
       {/* ── Keyboard shortcuts help ── */}
       {showShortcuts && (
