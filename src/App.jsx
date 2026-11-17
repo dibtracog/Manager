@@ -65,17 +65,20 @@ import { calculateRelevanceScore, calculateTopFocusCount } from './formula.js';
 import { 
   isSupabaseConfigured, 
   signInWithGoogle, 
-  signOut, 
-  getSession, 
-  onAuthStateChange 
+  signOut,
+  onAuthStateChange,
+  rememberProviderToken,
+  isDriveTokenUsable,
+  onDriveTokenChange
 } from './lib/supabase.js';
 import { 
   syncAllData, 
   subscribeToCloudChanges, 
   syncSingleTaskUpsert, 
   syncSingleTaskDelete, 
-  syncSingleVaultUpsert, 
-  syncSingleVaultDelete 
+  syncSingleVaultUpsert,
+  syncSingleVaultDelete,
+  cancelPendingDeletes
 } from './lib/sync.js';
 import { GoogleIcon } from './components/GoogleIcon.jsx';
 
@@ -1363,6 +1366,7 @@ export default function App() {
   const vaultMediaRecorderRef = useRef(null);
   const vaultAudioChunksRef = useRef([]);
   const vaultTimerRef = useRef(null);
+  const vaultRecordStartRef = useRef(0);
   const vaultDirectUploadInputRef = useRef(null);
 
   // Hidden file inputs
@@ -1387,38 +1391,44 @@ export default function App() {
     loadData();
   }, []);
 
-  // Initialize Auth listener and Supabase sync
-  useEffect(() => {
-    getSession().then(session => {
-      if (session?.user) {
-        setUser(session.user);
-        userRef.current = session.user;
-        setSyncStatus('syncing');
-        syncAllData(session.user).then(() => {
-          setSyncStatus('synced');
-        }).catch(err => {
-          console.warn('Initial sync error:', err);
-          setSyncStatus('error');
-        });
+  // Single-flight full sync: concurrent callers share one run so the same
+  // asset is never uploaded to Drive twice.
+  const syncInFlightRef = useRef(null);
+  const runFullSync = (activeUser) => {
+    if (!activeUser) return Promise.resolve();
+    if (syncInFlightRef.current) return syncInFlightRef.current;
+    setSyncStatus('syncing');
+    const run = (async () => {
+      try {
+        const result = await syncAllData(activeUser);
+        setTasks(await getAllTasksFromDB());
+        setVaultAssets(await getAllVaultAssetsFromDB());
+        setSyncStatus(result?.success ? 'synced' : 'error');
+        if (!result?.success) console.warn('Sync finished with errors:', result?.error);
+      } catch (err) {
+        console.warn('Sync error:', err);
+        setSyncStatus('error');
+      } finally {
+        syncInFlightRef.current = null;
       }
-    });
+    })();
+    syncInFlightRef.current = run;
+    return run;
+  };
 
-    const { data: { subscription } } = onAuthStateChange(async (event, session) => {
+  // Initialize Auth listener and Supabase sync.
+  // supabase-js v2 emits INITIAL_SESSION on subscribe, which covers app start.
+  useEffect(() => {
+    const { data: { subscription } } = onAuthStateChange((event, session) => {
       if (session?.user) {
+        rememberProviderToken(session);
         const activeUser = session.user;
+        const isNewUser = userRef.current?.id !== activeUser.id;
         setUser(activeUser);
         userRef.current = activeUser;
-        setSyncStatus('syncing');
-        try {
-          await syncAllData(activeUser);
-          const freshTasks = await getAllTasksFromDB();
-          setTasks(freshTasks);
-          const freshVault = await getAllVaultAssetsFromDB();
-          setVaultAssets(freshVault);
-          setSyncStatus('synced');
-        } catch (err) {
-          console.warn('Auth state change sync error:', err);
-          setSyncStatus('error');
+        // Token refreshes don't need a full re-sync; realtime keeps us current.
+        if (event !== 'TOKEN_REFRESHED' || isNewUser) {
+          runFullSync(activeUser);
         }
       } else if (event === 'SIGNED_OUT') {
         setUser(null);
@@ -1432,6 +1442,35 @@ export default function App() {
     };
   }, []);
 
+  // Google Drive token health: Google access tokens expire after ~1h and
+  // Supabase can't refresh them, so surface a "Reconnect Drive" prompt.
+  const [driveNeedsReconnect, setDriveNeedsReconnect] = useState(false);
+  useEffect(() => {
+    if (!user) {
+      setDriveNeedsReconnect(false);
+      return;
+    }
+    const check = () => setDriveNeedsReconnect(!isDriveTokenUsable());
+    check();
+    const unsubscribe = onDriveTokenChange(check);
+    const interval = setInterval(check, 60 * 1000);
+    return () => {
+      unsubscribe();
+      clearInterval(interval);
+    };
+  }, [user]);
+
+  const reconnectGoogleDrive = async () => {
+    try {
+      // Re-running Google OAuth issues a fresh Drive token; SIGNED_IN then
+      // triggers a full sync that uploads/deletes anything that was deferred.
+      await signInWithGoogle();
+    } catch (err) {
+      console.error('Drive reconnect error:', err);
+      alert(err.message);
+    }
+  };
+
   // Realtime updates subscription
   useEffect(() => {
     if (!user) return;
@@ -1444,20 +1483,22 @@ export default function App() {
     };
   }, [user]);
 
+  // Every local save stamps `updatedAt`; sync uses it to decide which side is newer.
   const persistTask = async (task) => {
-    await saveTaskToDB(task);
+    const stamped = { ...task, updatedAt: Date.now() };
+    await saveTaskToDB(stamped);
     if (userRef.current) {
-      syncSingleTaskUpsert(task, userRef.current);
+      syncSingleTaskUpsert(stamped, userRef.current);
     }
+    return stamped;
   };
 
   const removeTask = async (id) => {
     await deleteTaskFromDB(id);
     setTasks(prev => prev.filter(t => t.id !== id));
     if (selectedTaskId === id) setSelectedTaskId(null);
-    if (userRef.current) {
-      syncSingleTaskDelete(id, userRef.current);
-    }
+    // Queued even when signed out, so the cloud copy can't resurrect it later
+    syncSingleTaskDelete(id, userRef.current);
   };
 
   const registerAssetToVault = async (asset, taskTitle = '') => {
@@ -1475,6 +1516,91 @@ export default function App() {
     if (userRef.current) {
       syncSingleVaultUpsert(vaultItem, userRef.current);
     }
+  };
+
+  // ── Backup export / import ──
+  // Format v2: { app, version, exportedAt, tasks: [...], vault: [...] }.
+  // Import also accepts the legacy v1 format (a bare array of tasks).
+  const handleExportBackup = async () => {
+    const [allTasks, allVault] = await Promise.all([getAllTasksFromDB(), getAllVaultAssetsFromDB()]);
+    const stripLocal = ({ _syncedAt, ...rest }) => rest;
+    const payload = {
+      app: 'manager',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      tasks: allTasks.map(stripLocal),
+      vault: allVault.map(stripLocal),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `manager-backup-${new Date().toISOString().split('T')[0]}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleImportBackup = async (file) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(await file.text());
+    } catch {
+      alert('Import failed: the file is not valid JSON.');
+      return;
+    }
+
+    const rawTasks = Array.isArray(parsed) ? parsed : parsed?.tasks;
+    const rawVault = Array.isArray(parsed) ? [] : (parsed?.vault ?? []);
+    if (!Array.isArray(rawTasks) || !Array.isArray(rawVault)) {
+      alert('Import failed: this is not a Manager backup file.');
+      return;
+    }
+
+    const isRecord = (r) =>
+      r && typeof r === 'object' && !Array.isArray(r) &&
+      ((typeof r.id === 'string' && r.id.length > 0) || typeof r.id === 'number');
+    const validTasks = rawTasks.filter(isRecord);
+    const validVault = rawVault.filter(isRecord);
+    const skipped = (rawTasks.length - validTasks.length) + (rawVault.length - validVault.length);
+
+    if (validTasks.length === 0 && validVault.length === 0) {
+      alert('Import failed: no valid tasks or vault items found in this file.');
+      return;
+    }
+
+    cancelPendingDeletes({
+      taskIds: validTasks.map(t => t.id),
+      vaultIds: validVault.map(v => v.id),
+    });
+
+    // persistTask stamps updatedAt = now, so restored data wins over older cloud copies
+    const savedTasks = [];
+    for (const { _syncedAt, ...task } of validTasks) {
+      savedTasks.push(await persistTask(task));
+    }
+
+    const savedVault = [];
+    for (const { _syncedAt, ...asset } of validVault) {
+      const stamped = { ...asset, updatedAt: Date.now() };
+      await saveVaultAssetToDB(stamped);
+      savedVault.push(stamped);
+      if (userRef.current) syncSingleVaultUpsert(stamped, userRef.current);
+    }
+
+    // Merge into existing state instead of replacing it
+    const mergeById = (prev, incoming) => {
+      const map = new Map(prev.map(item => [item.id, item]));
+      incoming.forEach(item => map.set(item.id, item));
+      return [...map.values()];
+    };
+    setTasks(prev => mergeById(prev, savedTasks));
+    if (savedVault.length) setVaultAssets(prev => mergeById(prev, savedVault));
+
+    alert(
+      `Imported ${savedTasks.length} task(s)` +
+      (savedVault.length ? ` and ${savedVault.length} vault item(s)` : '') +
+      (skipped ? `. Skipped ${skipped} invalid entr${skipped === 1 ? 'y' : 'ies'}.` : '.')
+    );
   };
 
   // Helper to determine which tasks currently reference a given asset
@@ -1729,6 +1855,9 @@ export default function App() {
 
       mediaRecorder.onstop = () => {
         const audioBlob = new Blob(vaultAudioChunksRef.current, { type: 'audio/webm' });
+        // Measured from a ref: `vaultRecordSeconds` here would be the stale value (0)
+        // captured when recording started.
+        const elapsed = Math.max(1, Math.round((Date.now() - vaultRecordStartRef.current) / 1000));
         const reader = new FileReader();
         reader.onloadend = async () => {
           const base64Url = reader.result;
@@ -1736,7 +1865,7 @@ export default function App() {
             id: 'vault-audio-' + Date.now(),
             name: `Vault Memo ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
             url: base64Url,
-            duration: vaultRecordSeconds || 1,
+            duration: elapsed,
             type: 'audio',
             isAudio: true,
             createdAt: Date.now()
@@ -1748,6 +1877,7 @@ export default function App() {
       };
 
       mediaRecorder.start();
+      vaultRecordStartRef.current = Date.now();
       setIsVaultRecording(true);
       setVaultRecordSeconds(0);
       vaultTimerRef.current = setInterval(() => {
@@ -1777,9 +1907,7 @@ export default function App() {
     for (const item of unlinked) {
       if (item.id) {
         await deleteVaultAssetFromDB(item.id);
-        if (userRef.current) {
-          syncSingleVaultDelete(item, userRef.current);
-        }
+        syncSingleVaultDelete(item, userRef.current);
       }
     }
     const unlinkedIds = new Set(unlinked.map(u => u.id).filter(Boolean));
@@ -1794,9 +1922,7 @@ export default function App() {
     if (targetId) {
       await deleteVaultAssetFromDB(targetId);
       setVaultAssets(prev => prev.filter(v => v.id !== targetId));
-      if (userRef.current) {
-        syncSingleVaultDelete(asset, userRef.current);
-      }
+      syncSingleVaultDelete(asset, userRef.current);
     } else {
       setVaultAssets(prev => prev.filter(v => v.url !== targetUrl));
     }
@@ -2295,16 +2421,39 @@ export default function App() {
           {/* Left Brand container & Sync Status Indicator */}
           <div className="flex items-center gap-2.5 z-10">
             {user ? (
-              <div 
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[11px] font-medium"
-                title="Supabase & Google Drive synced"
-              >
-                {syncStatus === 'syncing' ? (
-                  <RefreshCw size={11} className="animate-spin text-emerald-400" />
+              <div className="flex items-center gap-1.5">
+                {syncStatus === 'error' ? (
+                  <button
+                    onClick={() => runFullSync(userRef.current)}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-red-500/10 border border-red-500/20 text-red-400 hover:text-red-300 text-[11px] font-medium transition"
+                    title="Some changes failed to sync (see console). Click to retry."
+                  >
+                    <CloudOff size={11} />
+                    <span>Sync error · Retry</span>
+                  </button>
                 ) : (
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                  <div
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[11px] font-medium"
+                    title="Supabase synced"
+                  >
+                    {syncStatus === 'syncing' ? (
+                      <RefreshCw size={11} className="animate-spin text-emerald-400" />
+                    ) : (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                    )}
+                    <span>{syncStatus === 'syncing' ? 'Syncing...' : 'Synced'}</span>
+                  </div>
                 )}
-                <span>{syncStatus === 'syncing' ? 'Syncing...' : 'Synced'}</span>
+                {driveNeedsReconnect && (
+                  <button
+                    onClick={reconnectGoogleDrive}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 hover:text-amber-300 text-[11px] font-medium transition"
+                    title="Google Drive access expired. New media won't back up until you reconnect."
+                  >
+                    <GoogleIcon size={11} />
+                    <span>Reconnect Drive</span>
+                  </button>
+                )}
               </div>
             ) : (
               <div 
@@ -2400,26 +2549,36 @@ export default function App() {
                     <div className="px-3 py-2 border-b border-neutral-800/80 mb-1">
                       <div className="font-semibold text-white truncate">{user.user_metadata?.full_name || 'User'}</div>
                       <div className="text-neutral-400 text-[11px] truncate">{user.email}</div>
-                      <div className="flex items-center gap-1.5 mt-1.5 text-[10px] text-emerald-400">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                        <span>Supabase + Drive Active</span>
-                      </div>
+                      {driveNeedsReconnect ? (
+                        <div className="flex items-center gap-1.5 mt-1.5 text-[10px] text-amber-400">
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+                          <span>Supabase active · Drive needs reconnect</span>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 mt-1.5 text-[10px] text-emerald-400">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                          <span>Supabase + Drive Active</span>
+                        </div>
+                      )}
                     </div>
+
+                    {driveNeedsReconnect && (
+                      <button
+                        onClick={() => {
+                          setIsAuthMenuOpen(false);
+                          reconnectGoogleDrive();
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-neutral-900 text-left text-amber-300 hover:text-amber-200 transition"
+                      >
+                        <GoogleIcon size={14} />
+                        <span>Reconnect Google Drive</span>
+                      </button>
+                    )}
 
                     <button
                       onClick={async () => {
-                        setSyncStatus('syncing');
-                        try {
-                          await syncAllData(user);
-                          const freshTasks = await getAllTasksFromDB();
-                          setTasks(freshTasks);
-                          const freshVault = await getAllVaultAssetsFromDB();
-                          setVaultAssets(freshVault);
-                          setSyncStatus('synced');
-                        } catch (err) {
-                          setSyncStatus('error');
-                        }
                         setIsAuthMenuOpen(false);
+                        await runFullSync(user);
                       }}
                       className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-neutral-900 text-left text-neutral-200 hover:text-white transition"
                     >
@@ -2480,12 +2639,7 @@ export default function App() {
 
                   <button 
                     onClick={() => {
-                      const blob = new Blob([JSON.stringify(tasks, null, 2)], { type: 'application/json' });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = `manager-backup-${new Date().toISOString().split('T')[0]}.json`;
-                      a.click();
+                      handleExportBackup();
                       setIsSettingsOpen(false);
                     }}
                     className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-neutral-900 text-left text-neutral-200 hover:text-white transition"
@@ -2493,7 +2647,7 @@ export default function App() {
                     <Download size={16} />
                     <div>
                       <div className="font-medium">Export Local Backup</div>
-                      <div className="text-xs text-neutral-400">Save tasks as JSON</div>
+                      <div className="text-xs text-neutral-400">Save tasks + vault as JSON</div>
                     </div>
                   </button>
 
@@ -2509,24 +2663,9 @@ export default function App() {
                       className="hidden" 
                       onChange={(e) => {
                         const file = e.target.files?.[0];
-                        if (file) {
-                          const reader = new FileReader();
-                          reader.onload = async (ev) => {
-                            try {
-                              const imported = JSON.parse(ev.target.result);
-                              if (Array.isArray(imported)) {
-                                for (const t of imported) {
-                                  await saveTaskToDB(t);
-                                }
-                                setTasks(imported);
-                                alert('Imported successfully!');
-                              }
-                            } catch (err) {
-                              alert('Invalid file format.');
-                            }
-                          };
-                          reader.readAsText(file);
-                        }
+                        // Reset so picking the same file again still fires onChange
+                        e.target.value = '';
+                        if (file) handleImportBackup(file);
                         setIsSettingsOpen(false);
                       }}
                     />
@@ -3746,9 +3885,7 @@ export default function App() {
                                                 if (aId) {
                                                   await deleteVaultAssetFromDB(aId);
                                                   setVaultAssets(prev => prev.filter(v => v.id !== aId));
-                                                  if (userRef.current) {
-                                                    syncSingleVaultDelete(aId, userRef.current);
-                                                  }
+                                                  syncSingleVaultDelete(aId, userRef.current);
                                                 }
                                               }}
                                               className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
@@ -3848,9 +3985,7 @@ export default function App() {
                                               if (docId) {
                                                 await deleteVaultAssetFromDB(docId);
                                                 setVaultAssets(prev => prev.filter(v => v.id !== docId));
-                                                if (userRef.current) {
-                                                  syncSingleVaultDelete(docId, userRef.current);
-                                                }
+                                                syncSingleVaultDelete(docId, userRef.current);
                                               }
                                             }}
                                             className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-red-500/10 transition"
@@ -3948,9 +4083,7 @@ export default function App() {
                                               if (imgId) {
                                                 await deleteVaultAssetFromDB(imgId);
                                                 setVaultAssets(prev => prev.filter(v => v.id !== imgId));
-                                                if (userRef.current) {
-                                                  syncSingleVaultDelete(imgId, userRef.current);
-                                                }
+                                                syncSingleVaultDelete(imgId, userRef.current);
                                               }
                                             }}
                                             className="p-1.5 rounded-lg bg-red-950/80 hover:bg-red-900 text-red-300 transition"

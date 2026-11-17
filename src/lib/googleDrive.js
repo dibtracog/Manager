@@ -8,6 +8,26 @@ const DRIVE_UPLOAD_URL = 'https://www.googleapis.com/upload/drive/v3/files?uploa
 const DRIVE_FILES_URL = 'https://www.googleapis.com/drive/v3/files';
 
 /**
+ * Thrown when Google rejects the access token (expired / revoked).
+ * Google access tokens live ~1 hour and Supabase does not refresh them,
+ * so callers should treat this as "user needs to reconnect Google Drive".
+ */
+export class DriveAuthError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'DriveAuthError';
+  }
+}
+
+async function throwForResponse(response, action) {
+  const errorText = await response.text().catch(() => '');
+  if (response.status === 401) {
+    throw new DriveAuthError(`Google Drive ${action} unauthorized (token expired or revoked)`);
+  }
+  throw new Error(`Google Drive ${action} failed (${response.status}): ${errorText}`);
+}
+
+/**
  * Converts a base64 DataURL to a Blob.
  */
 export function dataUrlToBlob(dataUrl) {
@@ -98,8 +118,7 @@ export async function uploadToDriveAppData({ content, name, mimeType, providerTo
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Google Drive upload failed (${response.status}): ${errorText}`);
+    await throwForResponse(response, 'upload');
   }
 
   const result = await response.json();
@@ -128,8 +147,7 @@ export async function downloadFromDriveAppData(fileId, providerToken) {
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Google Drive download failed (${response.status}): ${errorText}`);
+    await throwForResponse(response, 'download');
   }
 
   return await response.blob();
@@ -137,24 +155,25 @@ export async function downloadFromDriveAppData(fileId, providerToken) {
 
 /**
  * Deletes a file from Google Drive AppData folder.
+ * Resolves when the file is gone (404 counts as gone). Throws otherwise
+ * (DriveAuthError on an expired token) so callers can retry later.
  * @param {string} fileId - Google Drive File ID
  * @param {string} providerToken - Google OAuth Access Token
  */
 export async function deleteFromDriveAppData(fileId, providerToken) {
-  if (!providerToken || !fileId) return;
+  if (!fileId) return;
+  if (!providerToken) {
+    throw new DriveAuthError('Google OAuth access token is required for Drive delete.');
+  }
 
-  try {
-    const response = await fetch(`${DRIVE_FILES_URL}/${fileId}`, {
-      method: 'DELETE',
-      headers: {
-        Authorization: `Bearer ${providerToken}`,
-      },
-    });
+  const response = await fetch(`${DRIVE_FILES_URL}/${fileId}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${providerToken}`,
+    },
+  });
 
-    if (!response.ok && response.status !== 404) {
-      console.warn(`Drive file deletion returned status ${response.status}`);
-    }
-  } catch (err) {
-    console.error('Failed to delete file from Google Drive:', err);
+  if (!response.ok && response.status !== 404) {
+    await throwForResponse(response, 'delete');
   }
 }

@@ -1,26 +1,63 @@
-import { supabase, isSupabaseConfigured, getGoogleProviderToken } from './supabase.js';
-import { 
-  uploadToDriveAppData, 
-  downloadFromDriveAppData, 
+import {
+  supabase,
+  isSupabaseConfigured,
+  getGoogleProviderToken,
+  markProviderTokenExpired,
+} from './supabase.js';
+import {
+  uploadToDriveAppData,
+  downloadFromDriveAppData,
   deleteFromDriveAppData,
   blobToDataUrl,
-  dataUrlToBlob
+  DriveAuthError,
 } from './googleDrive.js';
 import {
   getAllTasksFromDB,
+  getTaskFromDB,
   saveTaskToDB,
   deleteTaskFromDB,
   getAllVaultAssetsFromDB,
+  getVaultAssetFromDB,
   saveVaultAssetToDB,
   deleteVaultAssetFromDB
 } from '../db.js';
+
+const HEAVY_ASSET_KEYS = ['documents', 'images', 'audios', 'videos'];
+
+// Local-only bookkeeping fields that must never be written to the cloud.
+// `_syncedAt` = the cloud `updated_at` (ms) this record last matched.
+const LOCAL_ONLY_KEYS = ['_syncedAt'];
+
+/**
+ * The moment a task was last changed locally. `updatedAt` is stamped on every
+ * save by persistTask; older records fall back to lastInteractedAt/createdAt.
+ */
+export function taskTimestamp(task) {
+  if (!task) return 0;
+  return task.updatedAt || task.lastInteractedAt || task.createdAt || 0;
+}
+
+function assetTimestamp(asset) {
+  if (!asset) return 0;
+  return asset.updatedAt || asset.registeredAt || asset.createdAt || 0;
+}
+
+function rowTimestamp(row) {
+  return row?.updated_at ? new Date(row.updated_at).getTime() : 0;
+}
+
+function stripLocalOnly(obj) {
+  const clean = { ...obj };
+  LOCAL_ONLY_KEYS.forEach(k => delete clean[k]);
+  return clean;
+}
 
 /**
  * Strips heavy data URLs from task document/image references before syncing to Supabase.
  * Keeps light metadata + driveFileId so Supabase stays well within free tier limits.
  */
 function sanitizeTaskForCloud(task) {
-  const clean = { ...task };
+  const clean = stripLocalOnly(task);
   const stripAsset = (asset) => {
     if (!asset) return asset;
     const { url, ...rest } = asset;
@@ -31,10 +68,9 @@ function sanitizeTaskForCloud(task) {
     return asset;
   };
 
-  if (Array.isArray(clean.documents)) clean.documents = clean.documents.map(stripAsset);
-  if (Array.isArray(clean.images)) clean.images = clean.images.map(stripAsset);
-  if (Array.isArray(clean.audios)) clean.audios = clean.audios.map(stripAsset);
-  if (Array.isArray(clean.videos)) clean.videos = clean.videos.map(stripAsset);
+  HEAVY_ASSET_KEYS.forEach(key => {
+    if (Array.isArray(clean[key])) clean[key] = clean[key].map(stripAsset);
+  });
   if (typeof clean.audioUrl === 'string' && clean.audioUrl.startsWith('data:')) {
     clean.audioUrl = '';
     clean.hasLocalAudio = true;
@@ -44,15 +80,263 @@ function sanitizeTaskForCloud(task) {
 }
 
 /**
+ * The cloud copy of a task has its data URLs stripped. When accepting a cloud
+ * version, keep the cloud's structure (so added/removed attachments on another
+ * device are respected) but re-attach any blob we still hold locally, by id.
+ */
+function reattachLocalBlobs(incoming, local) {
+  if (!local) return incoming;
+  const merged = { ...incoming };
+
+  HEAVY_ASSET_KEYS.forEach(key => {
+    if (!Array.isArray(merged[key])) return;
+    const localById = new Map((local[key] || []).filter(a => a?.id).map(a => [a.id, a]));
+    merged[key] = merged[key].map(item => {
+      if (!item || item.url) return item;
+      const localItem = item.id ? localById.get(item.id) : null;
+      if (localItem?.url) {
+        const { hasLocalBlob, ...rest } = item;
+        return { ...rest, url: localItem.url };
+      }
+      return item;
+    });
+  });
+
+  if (!merged.audioUrl && merged.hasLocalAudio && local.audioUrl) {
+    merged.audioUrl = local.audioUrl;
+    delete merged.hasLocalAudio;
+  }
+
+  return merged;
+}
+
+function taskFromRow(row, local) {
+  const cloudTs = rowTimestamp(row);
+  const fromCloud = {
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    relevanceScore: row.relevance_score,
+    ...stripLocalOnly(row.data || {}),
+    createdAt: local?.createdAt || row.data?.createdAt || new Date(row.created_at || Date.now()).getTime(),
+    updatedAt: cloudTs,
+    _syncedAt: cloudTs,
+  };
+  return reattachLocalBlobs(fromCloud, local);
+}
+
+function vaultFromRow(row, local) {
+  const cloudTs = rowTimestamp(row);
+  return {
+    ...stripLocalOnly(row.metadata || {}),
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    category: row.category,
+    size: row.size,
+    driveFileId: row.drive_file_id,
+    sourceTask: row.source_task,
+    url: local?.url || '',
+    createdAt: local?.createdAt || row.metadata?.createdAt || new Date(row.created_at || Date.now()).getTime(),
+    updatedAt: cloudTs,
+    _syncedAt: cloudTs,
+  };
+}
+
+function taskRow(task, user, ts) {
+  return {
+    id: task.id,
+    user_id: user.id,
+    title: task.title || 'Untitled Task',
+    status: task.status || 'todo',
+    relevance_score: task.relevanceScore || task.relevance || 0,
+    data: sanitizeTaskForCloud(task),
+    updated_at: new Date(ts).toISOString(),
+  };
+}
+
+function vaultRow(asset, user, driveFileId, ts) {
+  const { url, ...metadataWithoutLargeBlob } = stripLocalOnly(asset);
+  return {
+    id: asset.id,
+    user_id: user.id,
+    name: asset.name || 'Untitled Asset',
+    type: asset.type || 'document',
+    category: asset.category || 'documents',
+    size: asset.size || '',
+    drive_file_id: driveFileId || null,
+    source_task: asset.sourceTask || '',
+    metadata: { ...metadataWithoutLargeBlob, driveFileId: driveFileId || null },
+    updated_at: new Date(ts).toISOString(),
+  };
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// Delete outbox
+//
+// Deletes are recorded locally first and only removed from the outbox once
+// the cloud (and Drive) confirm. This means deletes made offline, while
+// signed out, or while the Drive token is expired are retried on the next
+// sync instead of being resurrected from the cloud copy.
+// ══════════════════════════════════════════════════════════════════════════
+const OUTBOX_KEY = 'manager_delete_outbox_v1';
+
+function readOutbox() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '{}');
+    return {
+      tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+      vault: Array.isArray(parsed.vault) ? parsed.vault : [],
+      driveFiles: Array.isArray(parsed.driveFiles) ? parsed.driveFiles : [],
+    };
+  } catch {
+    return { tasks: [], vault: [], driveFiles: [] };
+  }
+}
+
+function writeOutbox(outbox) {
+  try {
+    localStorage.setItem(OUTBOX_KEY, JSON.stringify(outbox));
+  } catch (err) {
+    console.warn('Could not persist delete outbox:', err);
+  }
+}
+
+function updateOutbox(mutator) {
+  const outbox = readOutbox();
+  mutator(outbox);
+  writeOutbox(outbox);
+}
+
+function enqueueTaskDelete(taskId) {
+  updateOutbox(o => {
+    if (!o.tasks.includes(taskId)) o.tasks.push(taskId);
+  });
+}
+
+function enqueueVaultDelete(assetId, driveFileId) {
+  updateOutbox(o => {
+    if (assetId) {
+      const existing = o.vault.find(v => v.id === assetId);
+      if (existing) {
+        if (driveFileId && !existing.driveFileId) existing.driveFileId = driveFileId;
+      } else {
+        o.vault.push({ id: assetId, driveFileId: driveFileId || null });
+      }
+    } else if (driveFileId && !o.driveFiles.includes(driveFileId)) {
+      o.driveFiles.push(driveFileId);
+    }
+  });
+}
+
+async function flushTaskDelete(taskId) {
+  const { error } = await supabase.from('manager_tasks').delete().eq('id', taskId);
+  if (error) throw error;
+  updateOutbox(o => { o.tasks = o.tasks.filter(id => id !== taskId); });
+}
+
+/**
+ * Deletes the Supabase row, then queues the Drive file separately so a
+ * missing/expired Drive token never blocks the row delete.
+ */
+async function flushVaultDelete(entry, providerToken) {
+  let driveFileId = entry.driveFileId;
+  if (!driveFileId) {
+    const { data } = await supabase
+      .from('manager_vault')
+      .select('drive_file_id')
+      .eq('id', entry.id)
+      .maybeSingle();
+    driveFileId = data?.drive_file_id || null;
+  }
+
+  const { error } = await supabase.from('manager_vault').delete().eq('id', entry.id);
+  if (error) throw error;
+
+  updateOutbox(o => {
+    o.vault = o.vault.filter(v => v.id !== entry.id);
+    if (driveFileId && !o.driveFiles.includes(driveFileId)) o.driveFiles.push(driveFileId);
+  });
+
+  if (driveFileId) await flushDriveDelete(driveFileId, providerToken);
+}
+
+async function flushDriveDelete(fileId, providerToken) {
+  if (!providerToken) return; // stays queued until Drive is reconnected
+  try {
+    await deleteFromDriveAppData(fileId, providerToken);
+    updateOutbox(o => { o.driveFiles = o.driveFiles.filter(id => id !== fileId); });
+  } catch (err) {
+    handleDriveError(err);
+    console.warn(`Drive delete for ${fileId} deferred:`, err);
+  }
+}
+
+async function flushOutbox(providerToken) {
+  const outbox = readOutbox();
+  let failures = 0;
+  for (const taskId of outbox.tasks) {
+    try { await flushTaskDelete(taskId); } catch (err) { failures++; console.warn('Deferred task delete:', err); }
+  }
+  for (const entry of outbox.vault) {
+    try { await flushVaultDelete(entry, providerToken); } catch (err) { failures++; console.warn('Deferred vault delete:', err); }
+  }
+  for (const fileId of readOutbox().driveFiles) {
+    await flushDriveDelete(fileId, providerToken);
+  }
+  return failures;
+}
+
+/**
+ * Drops queued deletes for records that are being restored (e.g. backup import),
+ * so a stale delete doesn't remove them again on the next sync.
+ */
+export function cancelPendingDeletes({ taskIds = [], vaultIds = [] } = {}) {
+  const tSet = new Set(taskIds);
+  const vSet = new Set(vaultIds);
+  updateOutbox(o => {
+    o.tasks = o.tasks.filter(id => !tSet.has(id));
+    o.vault = o.vault.filter(v => !vSet.has(v.id));
+  });
+}
+
+/** True if there are Drive files waiting to be deleted (needs a valid token). */
+export function hasPendingDriveDeletes() {
+  return readOutbox().driveFiles.length > 0;
+}
+
+function handleDriveError(err) {
+  if (err instanceof DriveAuthError) markProviderTokenExpired();
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// Full sync
+// ══════════════════════════════════════════════════════════════════════════
+
+/**
  * Synchronizes local IndexedDB tasks and vault with Supabase & Google Drive.
+ *
+ * Conflict rule: per record, the side with the newer timestamp wins.
+ * A record that exists locally, is missing in the cloud, and has not been
+ * edited since it was last synced was deleted on another device → removed
+ * locally instead of being pushed back up.
+ *
+ * Returns { success, mode, driveReady, error? }.
  */
 export async function syncAllData(user) {
   if (!isSupabaseConfigured || !supabase || !user) {
-    return { success: true, mode: 'local' };
+    return { success: true, mode: 'local', driveReady: false };
   }
 
+  let failures = 0;
+
   try {
-    const providerToken = await getGoogleProviderToken();
+    let providerToken = await getGoogleProviderToken();
+
+    failures += await flushOutbox(providerToken);
+    const pending = readOutbox();
+    const pendingTaskDeletes = new Set(pending.tasks);
+    const pendingVaultDeletes = new Set(pending.vault.map(v => v.id));
 
     // ==========================================
     // 1. Sync Tasks
@@ -61,59 +345,49 @@ export async function syncAllData(user) {
     const { data: cloudTasks, error: taskErr } = await supabase
       .from('manager_tasks')
       .select('*')
-      .or(`user_id.eq.${user.id},user_id.is.null`);
+      .eq('user_id', user.id);
 
     if (taskErr) {
+      failures++;
       console.warn('Error fetching cloud tasks:', taskErr);
     } else {
       const cloudTaskMap = new Map((cloudTasks || []).map(t => [t.id, t]));
       const localTaskMap = new Map(localTasks.map(t => [t.id, t]));
 
-      // Merge Cloud into Local (if cloud is newer)
+      // Pull: cloud → local when cloud is newer
       for (const cloudRow of cloudTasks || []) {
+        if (pendingTaskDeletes.has(cloudRow.id)) continue;
         const local = localTaskMap.get(cloudRow.id);
-        const cloudUpdated = new Date(cloudRow.updated_at || 0).getTime();
-        const localUpdated = local ? (local.updatedAt || local.createdAt || 0) : 0;
-
-        if (!local || cloudUpdated > localUpdated) {
-          const mergedTask = {
-            id: cloudRow.id,
-            title: cloudRow.title,
-            status: cloudRow.status,
-            relevanceScore: cloudRow.relevance_score,
-            ...(cloudRow.data || {}),
-            createdAt: local?.createdAt || new Date(cloudRow.created_at || Date.now()).getTime(),
-            updatedAt: cloudUpdated,
-          };
-          // Preserve local heavy blobs if present
-          if (local) {
-            if (local.documents) mergedTask.documents = local.documents;
-            if (local.images) mergedTask.images = local.images;
-            if (local.audios) mergedTask.audios = local.audios;
-            if (local.videos) mergedTask.videos = local.videos;
-            if (local.audioUrl) mergedTask.audioUrl = local.audioUrl;
-          }
-          await saveTaskToDB(mergedTask);
+        const cloudTs = rowTimestamp(cloudRow);
+        if (!local || cloudTs > taskTimestamp(local)) {
+          await saveTaskToDB(taskFromRow(cloudRow, local));
+        } else if (cloudTs === taskTimestamp(local) && local._syncedAt !== cloudTs) {
+          await saveTaskToDB({ ...local, _syncedAt: cloudTs });
         }
       }
 
-      // Push Local into Cloud (if local is newer or missing in cloud)
+      // Push: local → cloud when local is newer / new; drop remote deletes
       for (const local of localTasks) {
+        if (pendingTaskDeletes.has(local.id)) continue;
         const cloudRow = cloudTaskMap.get(local.id);
-        const cloudUpdated = cloudRow ? new Date(cloudRow.updated_at || 0).getTime() : 0;
-        const localUpdated = local.updatedAt || local.createdAt || Date.now();
+        const localTs = taskTimestamp(local) || Date.now();
 
-        if (!cloudRow || localUpdated > cloudUpdated) {
-          const sanitized = sanitizeTaskForCloud(local);
-          await supabase.from('manager_tasks').upsert({
-            id: local.id,
-            user_id: user.id,
-            title: local.title || 'Untitled Task',
-            status: local.status || 'todo',
-            relevance_score: local.relevanceScore || local.relevance || 0,
-            data: sanitized,
-            updated_at: new Date(localUpdated).toISOString(),
-          });
+        if (!cloudRow) {
+          const deletedElsewhere = local._syncedAt && localTs <= local._syncedAt;
+          if (deletedElsewhere) {
+            await deleteTaskFromDB(local.id);
+            continue;
+          }
+        } else if (localTs <= rowTimestamp(cloudRow)) {
+          continue;
+        }
+
+        const { error } = await supabase.from('manager_tasks').upsert(taskRow(local, user, localTs));
+        if (error) {
+          failures++;
+          console.warn(`Failed to push task ${local.id}:`, error);
+        } else {
+          await saveTaskToDB({ ...local, _syncedAt: localTs });
         }
       }
     }
@@ -125,52 +399,56 @@ export async function syncAllData(user) {
     const { data: cloudVault, error: vaultErr } = await supabase
       .from('manager_vault')
       .select('*')
-      .or(`user_id.eq.${user.id},user_id.is.null`);
+      .eq('user_id', user.id);
 
     if (vaultErr) {
+      failures++;
       console.warn('Error fetching cloud vault assets:', vaultErr);
     } else {
       const cloudVaultMap = new Map((cloudVault || []).map(v => [v.id, v]));
       const localVaultMap = new Map(localVault.map(v => [v.id, v]));
 
-      // Merge Cloud into Local
+      // Pull: cloud → local
       for (const cloudRow of cloudVault || []) {
+        if (pendingVaultDeletes.has(cloudRow.id)) continue;
         const local = localVaultMap.get(cloudRow.id);
-        if (!local) {
-          // Asset exists in cloud but not locally: save metadata
-          const newAsset = {
-            id: cloudRow.id,
-            name: cloudRow.name,
-            type: cloudRow.type,
-            category: cloudRow.category,
-            size: cloudRow.size,
-            driveFileId: cloudRow.drive_file_id,
-            sourceTask: cloudRow.source_task,
-            ...(cloudRow.metadata || {}),
-            createdAt: new Date(cloudRow.created_at || Date.now()).getTime(),
-            updatedAt: new Date(cloudRow.updated_at || Date.now()).getTime(),
-          };
+        const cloudTs = rowTimestamp(cloudRow);
 
-          // Download blob from Google Drive if providerToken is present
-          if (cloudRow.drive_file_id && providerToken) {
+        if (!local || cloudTs > assetTimestamp(local)) {
+          const merged = vaultFromRow(cloudRow, local);
+
+          // Fetch the blob from Drive if we don't hold it locally
+          if (!merged.url && cloudRow.drive_file_id && providerToken) {
             try {
               const blob = await downloadFromDriveAppData(cloudRow.drive_file_id, providerToken);
-              const dataUrl = await blobToDataUrl(blob);
-              newAsset.url = dataUrl;
+              merged.url = await blobToDataUrl(blob);
             } catch (err) {
+              handleDriveError(err);
+              if (err instanceof DriveAuthError) providerToken = null;
               console.warn(`Could not preload Drive asset ${cloudRow.name}:`, err);
             }
           }
-
-          await saveVaultAssetToDB(newAsset);
+          await saveVaultAssetToDB(merged);
+          localVaultMap.set(merged.id, merged);
         }
       }
 
-      // Sync Local Assets to Google Drive & Cloud
-      for (const local of localVault) {
-        let driveFileId = local.driveFileId;
+      // Push: local → Drive + cloud
+      for (const original of localVault) {
+        if (pendingVaultDeletes.has(original.id)) continue;
+        const local = localVaultMap.get(original.id) || original;
+        const cloudRow = cloudVaultMap.get(local.id);
+        const localTs = assetTimestamp(local) || Date.now();
 
-        // If local asset has dataUrl and no driveFileId, upload to Google Drive AppData
+        if (!cloudRow && local._syncedAt && localTs <= local._syncedAt) {
+          // Deleted on another device: drop locally (Drive file was removed there)
+          await deleteVaultAssetFromDB(local.id);
+          continue;
+        }
+
+        let driveFileId = local.driveFileId;
+        let uploadedNow = false;
+
         if (!driveFileId && local.url && local.url.startsWith('data:') && providerToken) {
           try {
             const uploaded = await uploadToDriveAppData({
@@ -180,108 +458,96 @@ export async function syncAllData(user) {
               providerToken,
             });
             driveFileId = uploaded.fileId;
-            local.driveFileId = driveFileId;
-            await saveVaultAssetToDB(local);
+            uploadedNow = true;
           } catch (driveErr) {
+            handleDriveError(driveErr);
+            if (driveErr instanceof DriveAuthError) providerToken = null;
             console.warn(`Failed to upload ${local.name} to Google Drive:`, driveErr);
           }
         }
 
-        // Upsert metadata to Supabase
-        const cloudRow = cloudVaultMap.get(local.id);
-        const cloudUpdated = cloudRow ? new Date(cloudRow.updated_at || 0).getTime() : 0;
-        const localUpdated = local.updatedAt || local.createdAt || Date.now();
+        const cloudTs = cloudRow ? rowTimestamp(cloudRow) : 0;
+        const needsPush = !cloudRow || localTs > cloudTs || (driveFileId && !cloudRow.drive_file_id);
+        if (!needsPush) continue;
 
-        if (!cloudRow || localUpdated > cloudUpdated || (driveFileId && !cloudRow.drive_file_id)) {
-          const { url, ...metadataWithoutLargeBlob } = local;
-          await supabase.from('manager_vault').upsert({
-            id: local.id,
-            user_id: user.id,
-            name: local.name || 'Untitled Asset',
-            type: local.type || 'document',
-            category: local.category || 'documents',
-            size: local.size || '',
-            drive_file_id: driveFileId || null,
-            source_task: local.sourceTask || '',
-            metadata: metadataWithoutLargeBlob,
-            updated_at: new Date(localUpdated).toISOString(),
-          });
+        // An upload attaches new data, so it must beat the cloud timestamp.
+        const pushTs = uploadedNow ? Math.max(Date.now(), localTs) : localTs;
+        const { error } = await supabase.from('manager_vault').upsert(vaultRow(local, user, driveFileId, pushTs));
+        if (error) {
+          failures++;
+          console.warn(`Failed to push vault asset ${local.id}:`, error);
+        } else {
+          await saveVaultAssetToDB({ ...local, driveFileId: driveFileId || local.driveFileId, updatedAt: pushTs, _syncedAt: pushTs });
         }
       }
     }
 
-    return { success: true, mode: 'cloud' };
+    const driveReady = Boolean(await getGoogleProviderToken());
+    return failures === 0
+      ? { success: true, mode: 'cloud', driveReady }
+      : { success: false, mode: 'cloud', driveReady, error: new Error(`${failures} sync operation(s) failed`) };
   } catch (err) {
     console.error('Error during full sync:', err);
-    return { success: false, error: err };
+    return { success: false, mode: 'cloud', driveReady: false, error: err };
   }
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// Realtime
+// ══════════════════════════════════════════════════════════════════════════
+
 /**
- * Realtime listener for cross-device changes.
+ * Realtime listener for cross-device changes (scoped to this user's rows).
  */
 export function subscribeToCloudChanges(user, { onTasksChange, onVaultChange }) {
   if (!isSupabaseConfigured || !supabase || !user) {
     return { unsubscribe: () => {} };
   }
 
-  const channel = supabase.channel('manager-realtime-channel')
-    .on('postgres_changes', {
-      event: '*',
-      schema: 'public',
-      table: 'manager_tasks'
-    }, async (payload) => {
-      if (payload.eventType === 'DELETE') {
-        await deleteTaskFromDB(payload.old.id);
-      } else if (payload.new) {
-        const row = payload.new;
-        const local = await getAllTasksFromDB().then(ts => ts.find(t => t.id === row.id));
-        const updated = {
-          id: row.id,
-          title: row.title,
-          status: row.status,
-          relevanceScore: row.relevance_score,
-          ...(row.data || {}),
-          createdAt: local?.createdAt || new Date(row.created_at || Date.now()).getTime(),
-          updatedAt: new Date(row.updated_at || Date.now()).getTime(),
-        };
-        await saveTaskToDB(updated);
-      }
-      if (onTasksChange) {
-        const fresh = await getAllTasksFromDB();
-        onTasksChange(fresh);
-      }
-    })
-    .on('postgres_changes', {
-      event: '*',
-      schema: 'public',
-      table: 'manager_vault'
-    }, async (payload) => {
-      if (payload.eventType === 'DELETE') {
-        await deleteVaultAssetFromDB(payload.old.id);
-      } else if (payload.new) {
-        const row = payload.new;
-        const local = await getAllVaultAssetsFromDB().then(vs => vs.find(v => v.id === row.id));
-        const updated = {
-          id: row.id,
-          name: row.name,
-          type: row.type,
-          category: row.category,
-          size: row.size,
-          driveFileId: row.drive_file_id,
-          sourceTask: row.source_task,
-          ...(row.metadata || {}),
-          url: local?.url || '',
-          createdAt: local?.createdAt || new Date(row.created_at || Date.now()).getTime(),
-          updatedAt: new Date(row.updated_at || Date.now()).getTime(),
-        };
-        await saveVaultAssetToDB(updated);
-      }
-      if (onVaultChange) {
-        const fresh = await getAllVaultAssetsFromDB();
-        onVaultChange(fresh);
-      }
-    })
+  // DELETE payloads may carry only the primary key under RLS, so a missing
+  // user_id is accepted (ids are random and only ever exist for this user locally).
+  const isMine = (row) => !row?.user_id || row.user_id === user.id;
+  const ownRows = `user_id=eq.${user.id}`;
+
+  const onTaskUpsert = async ({ new: row }) => {
+    if (!row || !isMine(row)) return;
+    if (readOutbox().tasks.includes(row.id)) return;
+    const local = await getTaskFromDB(row.id);
+    // Ignore echoes of our own writes and stale updates
+    if (local && taskTimestamp(local) >= rowTimestamp(row)) return;
+    await saveTaskToDB(taskFromRow(row, local));
+    if (onTasksChange) onTasksChange(await getAllTasksFromDB());
+  };
+
+  const onTaskDelete = async ({ old }) => {
+    if (!old?.id || !isMine(old)) return;
+    await deleteTaskFromDB(old.id);
+    if (onTasksChange) onTasksChange(await getAllTasksFromDB());
+  };
+
+  const onVaultUpsert = async ({ new: row }) => {
+    if (!row || !isMine(row)) return;
+    if (readOutbox().vault.some(v => v.id === row.id)) return;
+    const local = await getVaultAssetFromDB(row.id);
+    if (local && assetTimestamp(local) >= rowTimestamp(row)) return;
+    await saveVaultAssetToDB(vaultFromRow(row, local));
+    if (onVaultChange) onVaultChange(await getAllVaultAssetsFromDB());
+  };
+
+  const onVaultDelete = async ({ old }) => {
+    if (!old?.id || !isMine(old)) return;
+    await deleteVaultAssetFromDB(old.id);
+    if (onVaultChange) onVaultChange(await getAllVaultAssetsFromDB());
+  };
+
+  // Row filters are not applied to DELETE events, so deletes are subscribed unfiltered.
+  const channel = supabase.channel(`manager-realtime-${user.id}`)
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'manager_tasks', filter: ownRows }, onTaskUpsert)
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'manager_tasks', filter: ownRows }, onTaskUpsert)
+    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'manager_tasks' }, onTaskDelete)
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'manager_vault', filter: ownRows }, onVaultUpsert)
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'manager_vault', filter: ownRows }, onVaultUpsert)
+    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'manager_vault' }, onVaultDelete)
     .subscribe();
 
   return {
@@ -291,36 +557,42 @@ export function subscribeToCloudChanges(user, { onTasksChange, onVaultChange }) 
   };
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// Single-record background sync
+// ══════════════════════════════════════════════════════════════════════════
+
 /**
- * Upserts a single task to Supabase in the background (fire-and-forget or awaited).
+ * Upserts a single task to Supabase in the background.
  */
 export async function syncSingleTaskUpsert(task, user) {
   if (!isSupabaseConfigured || !supabase || !user) return;
   try {
-    const sanitized = sanitizeTaskForCloud(task);
-    await supabase.from('manager_tasks').upsert({
-      id: task.id,
-      user_id: user.id,
-      title: task.title || 'Untitled Task',
-      status: task.status || 'todo',
-      relevance_score: task.relevanceScore || task.relevance || 0,
-      data: sanitized,
-      updated_at: new Date(task.updatedAt || Date.now()).toISOString(),
-    });
+    const ts = taskTimestamp(task) || Date.now();
+    const { error } = await supabase.from('manager_tasks').upsert(taskRow(task, user, ts));
+    if (error) throw error;
+    // Only record the sync if the local copy wasn't edited again meanwhile
+    const current = await getTaskFromDB(task.id);
+    if (current && taskTimestamp(current) === ts) {
+      await saveTaskToDB({ ...current, _syncedAt: ts });
+    }
   } catch (err) {
+    // Left unsynced: the next full sync pushes it (local timestamp is newer)
     console.warn('Background task sync error:', err);
   }
 }
 
 /**
- * Deletes a single task from Supabase in the background.
+ * Deletes a single task from Supabase. Always queued first so the delete
+ * survives being offline / signed out.
  */
 export async function syncSingleTaskDelete(taskId, user) {
-  if (!isSupabaseConfigured || !supabase || !user) return;
+  if (!isSupabaseConfigured || !supabase || !taskId) return;
+  enqueueTaskDelete(taskId);
+  if (!user) return;
   try {
-    await supabase.from('manager_tasks').delete().eq('id', taskId);
+    await flushTaskDelete(taskId);
   } catch (err) {
-    console.warn('Background task delete sync error:', err);
+    console.warn('Task delete deferred to next sync:', err);
   }
 }
 
@@ -342,27 +614,26 @@ export async function syncSingleVaultUpsert(asset, user) {
           providerToken,
         });
         driveFileId = uploaded.fileId;
+        // Keep the in-memory (React state) object in step so later deletes/re-saves know the Drive id
         asset.driveFileId = driveFileId;
-        await saveVaultAssetToDB(asset);
       } catch (err) {
+        handleDriveError(err);
         console.warn('Drive upload error:', err);
       }
     }
 
-    const { url, ...metadataWithoutLargeBlob } = asset;
-    await supabase.from('manager_vault').upsert({
-      id: asset.id,
-      user_id: user.id,
-      name: asset.name || 'Untitled Asset',
-      type: asset.type || 'document',
-      category: asset.category || 'documents',
-      size: asset.size || '',
-      drive_file_id: driveFileId || null,
-      source_task: asset.sourceTask || '',
-      metadata: metadataWithoutLargeBlob,
-      updated_at: new Date(asset.updatedAt || Date.now()).toISOString(),
-    });
-    return asset;
+    const ts = assetTimestamp(asset) || Date.now();
+    const { error } = await supabase.from('manager_vault').upsert(vaultRow(asset, user, driveFileId, ts));
+    if (error) throw error;
+
+    const current = await getVaultAssetFromDB(asset.id);
+    if (current) {
+      const updated = { ...current, driveFileId: driveFileId || current.driveFileId };
+      if (assetTimestamp(current) === ts) updated._syncedAt = ts;
+      await saveVaultAssetToDB(updated);
+      return updated;
+    }
+    return { ...asset, driveFileId };
   } catch (err) {
     console.warn('Background vault sync error:', err);
     return asset;
@@ -370,38 +641,27 @@ export async function syncSingleVaultUpsert(asset, user) {
 }
 
 /**
- * Deletes a single vault asset from Google Drive and Supabase.
+ * Deletes a single vault asset from Supabase and Google Drive. Queued first
+ * so an expired Drive token or being offline doesn't orphan the Drive file.
  */
 export async function syncSingleVaultDelete(asset, user) {
-  if (!isSupabaseConfigured || !supabase || !user) return;
+  if (!isSupabaseConfigured || !supabase) return;
+  const assetId = typeof asset === 'string' ? asset : asset?.id;
+  const driveFileId = typeof asset === 'object' ? (asset?.driveFileId || asset?.drive_file_id || null) : null;
+  if (!assetId && !driveFileId) return;
+
+  enqueueVaultDelete(assetId, driveFileId);
+  if (!user) return;
+
   try {
-    const assetId = typeof asset === 'string' ? asset : asset?.id;
-    let driveId = typeof asset === 'object' ? (asset?.driveFileId || asset?.drive_file_id) : null;
-
-    // If driveId wasn't passed directly, look it up from Supabase before deleting the row
-    if (!driveId && assetId) {
-      const { data } = await supabase
-        .from('manager_vault')
-        .select('drive_file_id')
-        .eq('id', assetId)
-        .maybeSingle();
-      if (data?.drive_file_id) {
-        driveId = data.drive_file_id;
-      }
-    }
-
-    if (driveId) {
-      const providerToken = await getGoogleProviderToken();
-      if (providerToken) {
-        await deleteFromDriveAppData(driveId, providerToken);
-      }
-    }
-
+    const providerToken = await getGoogleProviderToken();
     if (assetId) {
-      await supabase.from('manager_vault').delete().eq('id', assetId);
+      const entry = readOutbox().vault.find(v => v.id === assetId) || { id: assetId, driveFileId };
+      await flushVaultDelete(entry, providerToken);
+    } else {
+      await flushDriveDelete(driveFileId, providerToken);
     }
   } catch (err) {
-    console.warn('Background vault delete sync error:', err);
+    console.warn('Vault delete deferred to next sync:', err);
   }
 }
-
