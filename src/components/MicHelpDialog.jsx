@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { MicOff, X } from 'lucide-react';
-import { micUnblockSteps, detectPlatform, isInstalledApp, watchMicPermission } from '../lib/micPermission.js';
+import { micUnblockSteps, detectPlatform, isInstalledApp, watchMicPermission, getMicPermissionState } from '../lib/micPermission.js';
 
 const COPY = {
   blocked: {
@@ -43,11 +43,20 @@ const CAN_RETRY = new Set(['blocked', 'dismissed', 'no-device', 'busy', 'unknown
 export default function MicHelpDialog({ problem, onClose }) {
   const kind = problem?.kind || 'unknown';
   const copy = COPY[kind] || COPY.unknown;
+  // "denied" = blocked in site settings; otherwise the browser app's own
+  // Android permission is the likely cause, so its step goes first.
+  const [siteState, setSiteState] = useState('unknown');
+  useEffect(() => {
+    if (!problem) return;
+    let live = true;
+    getMicPermissionState().then(s => { if (live) setSiteState(s); });
+    return () => { live = false; };
+  }, [problem]);
   const steps = useMemo(() => (
     SHOW_STEPS.has(kind)
-      ? micUnblockSteps(detectPlatform(), { installed: isInstalledApp(), host: window.location.host })
+      ? micUnblockSteps(detectPlatform(), { installed: isInstalledApp(), host: window.location.host, siteState })
       : []
-  ), [kind]);
+  ), [kind, siteState]);
 
   // Once it's allowed in settings, start recording right away.
   useEffect(() => {

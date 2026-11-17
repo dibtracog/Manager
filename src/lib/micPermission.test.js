@@ -29,11 +29,15 @@ describe('detectPlatform', () => {
 });
 
 describe('micUnblockSteps', () => {
-  it('points an installed Android app at app info, site settings and the browser app permission', () => {
-    const steps = micUnblockSteps({ os: 'android', browser: 'chrome' }, { installed: true, host: 'example.app' }).join('\n');
-    expect(steps).toMatch(/Long-press the Manager icon/);
-    expect(steps).toMatch(/example\.app/);
-    expect(steps).toMatch(/Apps → Chrome → Permissions → Microphone/);
+  it('on Android, puts Chrome\'s own permission first unless the site itself is blocked', () => {
+    const notBlocked = micUnblockSteps({ os: 'android', browser: 'chrome' }, { installed: true, host: 'example.app', siteState: 'prompt' });
+    expect(notBlocked[0]).toMatch(/Apps → Chrome → Permissions → Microphone/);
+    expect(notBlocked.join('\n')).toMatch(/Site settings → Microphone/);
+    expect(notBlocked.join('\n')).toMatch(/example\.app/);
+    expect(notBlocked.join('\n')).not.toMatch(/App info/); // installed app's App info only lists notifications
+
+    const blocked = micUnblockSteps({ os: 'android', browser: 'chrome' }, { installed: true, host: 'example.app', siteState: 'denied' });
+    expect(blocked[0]).toMatch(/Site settings → Microphone/);
   });
 
   it('tells an installed iPhone app to restart after changing the setting', () => {

@@ -77,19 +77,21 @@ export function isInstalledApp() {
  * Step-by-step instructions for allowing the microphone on this device.
  * @returns {string[]}
  */
-export function micUnblockSteps({ os, browser }, { installed = false, host = 'this site' } = {}) {
+export function micUnblockSteps({ os, browser }, { installed = false, host = 'this site', siteState = 'unknown' } = {}) {
   if (os === 'android') {
+    // An installed web app's own "App info" page only lists notifications:
+    // its microphone access lives in the browser's site settings, and the
+    // browser app itself also needs Android's microphone permission.
     const browserName = browser === 'samsung' ? 'Samsung Internet' : browser === 'firefox' ? 'Firefox' : browser === 'edge' ? 'Edge' : 'Chrome';
-    const steps = [];
-    if (installed) {
-      steps.push('Long-press the Manager icon on your home screen → App info → Permissions (or "Site settings") → Microphone → Allow.');
-      steps.push(`If that isn't there: open ${browserName} → ⋮ menu → Settings → Site settings → Microphone, tap ${host} under "Blocked" and choose Allow.`);
-    } else {
-      steps.push(`Tap the icon at the left of the address bar → Permissions → Microphone → Allow.`);
-      steps.push(`Or: ${browserName} ⋮ menu → Settings → Site settings → Microphone, tap ${host} under "Blocked" and choose Allow.`);
-    }
-    steps.push(`Still nothing? Phone Settings → Apps → ${browserName} → Permissions → Microphone → Allow. Manager uses ${browserName}'s microphone access.`);
-    steps.push('Come back here and tap Try again.');
+    const appStep = `Phone Settings → Apps → ${browserName} → Permissions → Microphone → "Allow only while using the app". ${installed ? 'The installed Manager app' : 'This site'} uses ${browserName}'s microphone access, so ${browserName} itself needs it.`;
+    const siteStep = browser === 'samsung'
+      ? `Samsung Internet → ☰ menu → Settings → Sites and downloads → Site permissions → Microphone: find ${host} and allow it.`
+      : `${browserName} → ⋮ menu → Settings → Site settings → Microphone: turn on "Sites can ask", and if ${host} is under "Blocked", tap it → Allow.`;
+    const tabStep = `Or open ${host} in a normal ${browserName} tab, tap the icon at the left of the address bar → Permissions → Microphone → Allow (or "Reset permissions").`;
+    // Site-level block shows as "denied"; if the site isn't blocked, the
+    // browser app's Android permission is the usual culprit.
+    const steps = siteState === 'denied' ? [siteStep, tabStep, appStep] : [appStep, siteStep, tabStep];
+    steps.push(installed ? 'Come back to Manager and tap Try again.' : 'Come back here and tap Try again.');
     return steps;
   }
   if (os === 'ios') {
