@@ -124,6 +124,7 @@ const ProjectsView = lazy(importWithReload(() => import('./components/ProjectsVi
 const PanelFallback = ({ className = 'h-40' }) => (
   <div className={`${className} rounded-xl border border-neutral-800 bg-neutral-950 animate-pulse`} aria-busy="true" />
 );
+import { matchesTask, captureSteps, appendNotes } from './lib/capture.js';
 import { formatTimeAgo } from './lib/format.js';
 import { buildBackupBlob, downloadBlob, parseBackup, BackupError } from './lib/backup.js';
 import { startHorizontalResize } from './lib/drag.js';
@@ -212,6 +213,10 @@ export default function App() {
   const [videoLinkDraft, setVideoLinkDraft] = useState(savedDraft.videoLinkDraft || '');
   const [linksDraft, setLinksDraft] = useState(Array.isArray(savedDraft.linksDraft) ? savedDraft.linksDraft : []);
   const [showLinkForm, setShowLinkForm] = useState(false);
+  const [captureBusy, setCaptureBusy] = useState(false);
+  const busyRef = useRef(false);
+  const captureError = useRef(null);
+  const [moreTools, setMoreTools] = useState(Boolean(savedDraft.descriptionText || savedDraft.subtasksDraft?.length || savedDraft.newSubtaskInput || savedDraft.videoLinkDraft || savedDraft.linksDraft?.length));
   const [showAdvancedInputs, setShowAdvancedInputs] = useState(
     Boolean(savedDraft.descriptionText || savedDraft.subtasksDraft?.length || savedDraft.newSubtaskInput || savedDraft.videoLinkDraft)
   );
@@ -699,8 +704,8 @@ export default function App() {
   }, [user]);
 
   // Every local save stamps `updatedAt`; sync uses it to decide which side is newer.
-  const saveTask = async (stamped) => {
-    await saveTaskToDB(stamped);
+  const saveTask = async (stamped, { strict = false } = {}) => {
+    await saveTaskToDB(stamped, { strict });
     if (userRef.current) {
       syncSingleTaskUpsert(stamped, userRef.current);
     }
@@ -806,9 +811,10 @@ export default function App() {
   }, []);
 
   /** Inserts or replaces tasks (by id) and saves them. */
-  const upsertTasks = async (list) => {
+  const upsertTasks = async (list, { persistFirst = false } = {}) => {
     const now = Date.now();
     const stampedList = list.map(t => ({ ...t, updatedAt: now }));
+    if (persistFirst) await Promise.all(stampedList.map(t => saveTask(t, { strict: true })));
     const byId = new Map(tasksRef.current.map(t => [t.id, t]));
     const fresh = stampedList.filter(t => !byId.has(t.id));
     stampedList.forEach(t => byId.set(t.id, t));
@@ -816,7 +822,7 @@ export default function App() {
     const next = [...fresh, ...tasksRef.current.map(t => byId.get(t.id))];
     tasksRef.current = next;
     setTasks(next);
-    await Promise.all(stampedList.map(saveTask));
+    if (!persistFirst) await Promise.all(stampedList.map(t => saveTask(t)));
     return stampedList;
   };
 
@@ -867,14 +873,14 @@ export default function App() {
     }
   };
 
-  const registerAssetToVault = async (asset, taskTitle = '') => {
+  const registerAssetToVault = async (asset, taskTitle = '', strict = false) => {
     const vaultItem = {
       ...asset,
       sourceTask: taskTitle || 'Quick Capture',
       registeredAt: Date.now(),
       updatedAt: Date.now(),
     };
-    await saveVaultAssetToDB(vaultItem);
+    await saveVaultAssetToDB(vaultItem, { strict });
     setVaultAssets(prev => {
       const filtered = prev.filter(v => (v.id ? v.id !== asset.id : v.url !== asset.url));
       return [...filtered, vaultItem];
@@ -1629,65 +1635,99 @@ export default function App() {
     setNewSubtaskInput('');
   };
 
-  // Submit / Add Task or Append
-  const handleCreateTask = async () => {
-    if (!inputText.trim() && !audioDraft && imagesDraft.length === 0 && docsDraft.length === 0 && !videoLinkDraft.trim() && linksDraft.length === 0) {
-      return;
-    }
+  const hasDraft = Boolean(inputText.trim() || descriptionText.trim() || newSubtaskInput.trim() ||
+    subtasksDraft.length || audioDraft || imagesDraft.length || docsDraft.length ||
+    videoLinkDraft.trim() || linksDraft.length);
 
+  // Keep the draft and the feed intact if IndexedDB rejects a capture.
+  const saveCapture = async (task) => {
+    await upsertTasks([task], { persistFirst: true });
+    resetInputs();
+    setMoreTools(false);
+    setFeedQuery('');
+    setSearching(false);
+    toast.success(appendTaskId ? 'Added to task' : 'Task added', { duration: 2000 });
+  };
+
+  const handleCreateTask = async () => {
+    if (!hasDraft || busyRef.current || isRecording) return;
+    busyRef.current = true;
+    dismissToast(captureError.current);
+    setCaptureBusy(true);
+    try {
+      await submitCapture();
+    } catch {
+      captureError.current = toast.error('Couldn’t save locally. Your draft is still here. Check available space and try again.');
+    } finally {
+      setCaptureBusy(false);
+      busyRef.current = false;
+    }
+  };
+
+  const submitCapture = async () => {
+    // Called after the task commits. A Vault failure should never
+    // prompt a duplicate capture or claim that a cleared draft is recoverable.
+    const registerCaptureAsset = async (asset, title) => {
+      try {
+        await registerAssetToVault(asset, title, true);
+      } catch {
+        toast.error('Task saved. An attachment could not be indexed in the Vault.');
+      }
+    };
+    const steps = captureSteps(subtasksDraft, newSubtaskInput, newId);
     // Append to existing task mode
     if (appendTaskId) {
-      const target = tasks.find(t => t.id === appendTaskId);
-      if (target) {
-        const existingAudios = (target.audios && target.audios.length > 0)
-          ? target.audios
-          : (target.audioUrl ? [{ id: 'audio-legacy-' + target.id, name: 'Voice Memo', url: target.audioUrl, duration: target.audioDuration || 1, createdAt: target.createdAt || Date.now() }] : []);
-
-        // One memo object for both the task and the Vault, so they share an id
-        // (they used to get two different ids, which broke linking and backup).
-        const newMemo = audioDraft ? {
-          id: newId('audio'),
-          name: `Voice Memo ${existingAudios.length + 1}`,
-          url: audioDraft.url,
-          duration: audioDraft.duration,
-          createdAt: Date.now()
-        } : null;
-        const appendedAudios = newMemo ? [...existingAudios, newMemo] : existingAudios;
-
-        let updated = {
-          ...target,
-          lastInteractedAt: Date.now(),
-          description: target.description
-            ? `${target.description}\n\n${inputText.trim()}`
-            : inputText.trim(),
-          images: [...(target.images || []), ...imagesDraft],
-          documents: [...(target.documents || []), ...docsDraft],
-          videoLink: videoLinkDraft.trim() || target.videoLink,
-          links: [...(target.links || []), ...linksDraft.filter(l => !(target.links || []).some(x => x.url === l.url))],
-          audios: appendedAudios,
-          audioUrl: appendedAudios[0]?.url || null,
-          audioDuration: appendedAudios[0]?.duration || 0
-        };
-        // New steps: into the last phase for phased tasks (flat list otherwise)
-        if (subtasksDraft.length) {
-          const phases = getTaskPhases(target);
-          updated = phases.length > 0 && target.phases?.length
-            ? withPhases(updated, phases.map((p, i) => (i === phases.length - 1 ? { ...p, subtasks: [...(p.subtasks || []), ...subtasksDraft] } : p)))
-            : { ...updated, subtasks: [...(target.subtasks || []), ...subtasksDraft] };
-        }
-        commitTask(appendTaskId, () => updated);
-
-        // Register to Vault
-        for (const doc of docsDraft) await registerAssetToVault(doc, target.title);
-        for (const img of imagesDraft) await registerAssetToVault(img, target.title);
-        if (newMemo) await registerAssetToVault(newMemo, target.title);
-        for (const link of updated.links.filter(l => linksDraft.some(d => d.id === l.id))) {
-          await registerAssetToVault(linkToVaultAsset(link), target.title);
-        }
-
-        resetInputs();
+      await flushPendingSave(appendTaskId);
+      const target = tasksRef.current.find(t => t.id === appendTaskId && !t.deletedAt);
+      if (!target) {
+        toast.error('This task is no longer available. Choose another task or remove the append target.');
         return;
       }
+      const existingAudios = (target.audios && target.audios.length > 0)
+        ? target.audios
+        : (target.audioUrl ? [{ id: 'audio-legacy-' + target.id, name: 'Voice Memo', url: target.audioUrl, duration: target.audioDuration || 1, createdAt: target.createdAt || Date.now() }] : []);
+
+      // One memo object for both the task and the Vault, so they share an id
+      // (they used to get two different ids, which broke linking and backup).
+      const newMemo = audioDraft ? {
+        id: newId('audio'),
+        name: `Voice Memo ${existingAudios.length + 1}`,
+        url: audioDraft.url,
+        duration: audioDraft.duration,
+        createdAt: Date.now()
+      } : null;
+      const appendedAudios = newMemo ? [...existingAudios, newMemo] : existingAudios;
+
+      let updated = {
+        ...target,
+        lastInteractedAt: Date.now(),
+        description: appendNotes(target.description, inputText, descriptionText),
+        images: [...(target.images || []), ...imagesDraft],
+        documents: [...(target.documents || []), ...docsDraft],
+        videoLink: videoLinkDraft.trim() || target.videoLink,
+        links: [...(target.links || []), ...linksDraft.filter(l => !(target.links || []).some(x => x.url === l.url))],
+        audios: appendedAudios,
+        audioUrl: appendedAudios[0]?.url || null,
+        audioDuration: appendedAudios[0]?.duration || 0
+      };
+      // New steps: into the last phase for phased tasks (flat list otherwise)
+      if (steps.length) {
+        const phases = getTaskPhases(target);
+        updated = phases.length > 0 && target.phases?.length
+          ? withPhases(updated, phases.map((p, i) => (i === phases.length - 1 ? { ...p, subtasks: [...(p.subtasks || []), ...steps] } : p)))
+          : { ...updated, subtasks: [...(target.subtasks || []), ...steps] };
+      }
+      await saveCapture(updated);
+
+      // Register to Vault
+      for (const doc of docsDraft) await registerCaptureAsset(doc, target.title);
+      for (const img of imagesDraft) await registerCaptureAsset(img, target.title);
+      if (newMemo) await registerCaptureAsset(newMemo, target.title);
+      for (const link of updated.links.filter(l => linksDraft.some(d => d.id === l.id))) {
+        await registerCaptureAsset(linkToVaultAsset(link), target.title);
+      }
+
+      return;
     }
 
     // New task creation
@@ -1702,14 +1742,14 @@ export default function App() {
     const newTask = {
       id: newId('task'),
       // "#tags" typed at the end become tags instead of staying in the title
-      title: stripTrailingHashtags(inputText.trim()) || 'Quick Capture',
+      title: stripTrailingHashtags(inputText.trim()) || descriptionText.trim().split('\n')[0].slice(0, 80) || steps[0]?.title || 'Quick Capture',
       description: descriptionText.trim(),
       createdAt: Date.now(),
       lastInteractedAt: Date.now(),
       completed: false,
       completedAt: null,
       downvotes: 0,
-      subtasks: subtasksDraft,
+      subtasks: steps,
       images: imagesDraft,
       documents: docsDraft,
       videoLink: videoLinkDraft.trim(),
@@ -1720,15 +1760,13 @@ export default function App() {
       tags: extractHashtags(inputText + '\n' + descriptionText)
     };
 
-    await upsertTasks([newTask]);
+    await saveCapture(newTask);
 
     // Register to Vault
-    for (const doc of docsDraft) await registerAssetToVault(doc, newTask.title);
-    for (const img of imagesDraft) await registerAssetToVault(img, newTask.title);
-    for (const aud of newAudios) await registerAssetToVault(aud, newTask.title);
-    for (const link of linksDraft) await registerAssetToVault(linkToVaultAsset(link), newTask.title);
-
-    resetInputs();
+    for (const doc of docsDraft) await registerCaptureAsset(doc, newTask.title);
+    for (const img of imagesDraft) await registerCaptureAsset(img, newTask.title);
+    for (const aud of newAudios) await registerCaptureAsset(aud, newTask.title);
+    for (const link of linksDraft) await registerCaptureAsset(linkToVaultAsset(link), newTask.title);
   };
 
   const resetInputs = () => {
@@ -2006,9 +2044,15 @@ export default function App() {
     return calculateTopFocusCount(scoredActiveTasks.length);
   }, [scoredActiveTasks.length]);
 
+  const [feedQuery, setFeedQuery] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [showAllOpen, setShowAllOpen] = useState(false);
   const feedTasks = useMemo(() => {
-    return [...pinnedTasks, ...scoredActiveTasks.slice(0, displayLimit)];
-  }, [pinnedTasks, scoredActiveTasks, displayLimit]);
+    const query = feedQuery.trim();
+    if (!query && !showAllOpen) return [...pinnedTasks, ...scoredActiveTasks.slice(0, displayLimit)];
+    const open = [...pinnedTasks, ...scoredActiveTasks, ...waitingTasks];
+    return query ? open.filter(task => matchesTask(task, query)) : open;
+  }, [pinnedTasks, scoredActiveTasks, waitingTasks, displayLimit, feedQuery, showAllOpen]);
 
   // Soonest date a waiting task comes back (for the "waiting" line under the feed)
   const nextResumeAt = useMemo(() => {
@@ -2626,47 +2670,85 @@ export default function App() {
           <div className={isDirectoryOpen ? "flex flex-col lg:flex-row gap-6 items-start w-full" : "max-w-2xl mx-auto flex flex-col gap-6 w-full"}>
             
             {/* Primary Column: Input Box & Feed Cards */}
-            <div className="flex-1 min-w-0 flex flex-col gap-6 w-full">
+            <div className="daily-feed flex-1 min-w-0 flex flex-col w-full">
 
-              {/* Complete Input Box */}
-              <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-3.5 sm:p-5 flex flex-col gap-3">
+              <div className="feed-heading">
+                <div>
+                  <h1>{feedQuery.trim() ? 'Search results' : showAllOpen ? 'All open tasks' : 'Focus'}</h1>
+                  <p role="status">{feedQuery.trim()
+                    ? `${feedTasks.length} ${feedTasks.length === 1 ? 'match' : 'matches'}`
+                    : feedTasks.length === activeTasks.length
+                    ? `${activeTasks.length} open ${activeTasks.length === 1 ? 'task' : 'tasks'}`
+                    : `${feedTasks.length} of ${activeTasks.length} open`}</p>
+                </div>
+                <div className="flex gap-2">
+                  {!searching && (showAllOpen || feedTasks.length < activeTasks.length) && <button type="button" onClick={() => { setFeedFocus(-1); setShowAllOpen(!showAllOpen); }}>
+                    {showAllOpen ? 'Back to focus' : 'All open'}
+                  </button>}
+                  <button type="button" aria-label={searching ? 'Close search' : 'Search open tasks'} aria-expanded={searching}
+                    onClick={() => { setSearching(!searching); setFeedQuery(''); setFeedFocus(-1); }}>
+                    {searching ? <X size={18} /> : <Search size={18} />}
+                  </button>
+                </div>
+              </div>
+              {searching && <input autoFocus type="search" className="feed-search" aria-label="Search open tasks"
+                placeholder="Search titles, notes, steps or #tags" value={feedQuery}
+                onChange={e => { setFeedQuery(e.target.value); setFeedFocus(-1); }}
+                onKeyDown={e => {
+                  if (e.key === 'Escape') { e.preventDefault(); setSearching(false); setFeedQuery(''); }
+                }} />}
+              <fieldset disabled={captureBusy} className="capture-box min-w-0 flex flex-col gap-3">
                 
                 {/* Append Banner if active */}
                 {appendTaskId && (
-                  <div className="flex items-center justify-between bg-neutral-900 border border-neutral-800 px-3 py-1.5 rounded-xl text-xs text-neutral-300">
+                  <div className="flex items-center justify-between gap-2 bg-neutral-900 border border-neutral-800 px-3 py-1.5 rounded-xl text-xs text-neutral-300 break-words">
                     <span>
                       Appending to: <strong className="text-white">{tasks.find(t => t.id === appendTaskId)?.title}</strong>
                     </span>
-                    <button onClick={() => setAppendTaskId('')} className="text-neutral-400 hover:text-white">
+                    <button aria-label="Cancel append" onClick={() => setAppendTaskId('')} className="grid h-10 w-10 shrink-0 place-items-center text-neutral-400 hover:text-white">
                       <X size={14} />
                     </button>
                   </div>
                 )}
 
-                {/* Primary Input Line */}
-                <div className="relative">
-                  <input
-                    ref={captureInputRef}
-                    type="text"
-                    value={inputText}
-                    onChange={(e) => setInputText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !showAdvancedInputs) {
-                        handleCreateTask();
-                      }
-                      if (e.key === 'Escape') e.currentTarget.blur();
-                    }}
-                    placeholder={appendTaskId ? "Add details or attachments to append..." : "Add a task or thought..."}
-                    className="w-full bg-black text-white placeholder-neutral-500 text-base px-4 py-3 sm:pr-16 rounded-xl border border-neutral-800 focus:outline-none focus:border-white transition peer"
-                  />
-                  {/* Shortcut hint (desktop only, hidden while typing) */}
-                  {!inputText && (
-                    <kbd className="hidden sm:block absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-mono text-neutral-500 border border-neutral-800 rounded-md px-1.5 py-0.5 pointer-events-none peer-focus:opacity-0 transition">
-                      Ctrl K
-                    </kbd>
-                  )}
-                </div>
+                <div className="capture-line">
+                  <button type="button" aria-expanded={moreTools} aria-label="Capture options"
+                    title="Voice, attachments, details and append"
+                    className="capture-options" onClick={() => {
+                      setMoreTools(!moreTools);
+                      setShowAppendPicker(false);
+                    }}>
+                    <ListPlus size={20}/><span className="hidden min-[375px]:inline">More</span>
+                  </button>
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      ref={captureInputRef}
+                      type="text"
+                      value={inputText}
+                      onChange={(e) => setInputText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && !e.repeat && !showAdvancedInputs) {
+                          handleCreateTask();
+                        }
+                        if (e.key === 'Escape') e.currentTarget.blur();
+                      }}
+                      aria-label="Task or thought"
+                      placeholder={appendTaskId ? "Add a note…" : "Add a task…"}
+                      className="w-full bg-black text-white placeholder-neutral-500 text-base px-4 py-3 sm:pr-16 rounded-xl border border-neutral-800 focus:outline-none focus:border-white transition peer"
+                    />
+                    {/* Shortcut hint (desktop only, hidden while typing) */}
+                    {!inputText && (
+                      <kbd className="hidden sm:block absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-mono text-neutral-500 border border-neutral-800 rounded-md px-1.5 py-0.5 pointer-events-none peer-focus:opacity-0 transition">
+                        Ctrl K
+                      </kbd>
+                    )}
+                  </div>
 
+                  <button type="button" className="capture-submit" onClick={handleCreateTask}
+                    disabled={!hasDraft || captureBusy || isRecording}>
+                    {captureBusy ? 'Saving…' : appendTaskId ? 'Append' : 'Add'}
+                  </button>
+                </div>
                 {/* Optional Extended Details Drawer */}
                 {showAdvancedInputs && (
                   <div className="flex flex-col gap-3 pt-2 border-t border-neutral-900">
@@ -2810,8 +2892,8 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Input Action Toolbar */}
-                <div className="flex items-center justify-between gap-2 pt-1">
+                {(moreTools || isRecording) && (
+                <div className="capture-toolbar">
                   <div className="flex items-center gap-1 sm:gap-2 flex-wrap min-w-0">
                     
                     {/* Voice Memo Button */}
@@ -2914,7 +2996,7 @@ export default function App() {
                         }`}
                       >
                         <Hash size={14} />
-                        <span className="hidden sm:inline">Append</span>
+                        <span className="hidden sm:inline">{appendTaskId ? "Change" : "Append"}</span>
                       </button>
 
                       {showAppendPicker && (
@@ -2945,21 +3027,12 @@ export default function App() {
 
                   </div>
 
-                  {/* Centered, Premium Add Button */}
-                  <button 
-                    onClick={handleCreateTask}
-                    disabled={!inputText.trim() && !audioDraft && imagesDraft.length === 0 && docsDraft.length === 0 && !videoLinkDraft.trim() && linksDraft.length === 0}
-                    className="h-9 shrink-0 px-3.5 sm:px-5 bg-white text-black font-semibold text-sm rounded-xl hover:bg-neutral-200 active:scale-95 transition-all flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:active:scale-100 disabled:hover:bg-white disabled:cursor-default"
-                  >
-                    <Plus size={16} />
-                    <span>{appendTaskId ? "Append" : "Add"}</span>
-                  </button>
                 </div>
-
-              </div>
+                )}
+              </fieldset>
 
               {/* Feed Cards List (Clean, No Headings) */}
-              <div className="flex flex-col gap-4 overflow-x-clip">
+              <div className="flex flex-col gap-3 overflow-x-clip">
                 {feedTasks.map((task, feedIndex) => {
                   const pinned = isPinned(task);
                   const completing = completingIds.has(task.id);
@@ -2994,7 +3067,11 @@ export default function App() {
 
                     <div className="flex-1 min-w-0">
                       <h3 className="text-[17px] sm:text-lg font-semibold text-white leading-snug break-words">
-                        {task.title}
+                        <button type="button" className="text-left break-words max-w-full hover:underline underline-offset-4"
+                          onClick={() => { setSelectedTaskId(task.id); setActiveTab('workstation'); }}>
+                          {task.title}
+                          <ChevronRight size={15} className="ml-1 inline text-neutral-400 sm:hidden" aria-hidden />
+                        </button>
                       </h3>
 
                       {task.description && (
@@ -3121,9 +3198,10 @@ export default function App() {
                       })()}
 
                       {/* Footer: when / labels on the left, actions on the right */}
-                      <div className="mt-3 -mb-1.5 flex items-center justify-between gap-2">
+                      <div className="feed-footer mt-2 -mb-1.5 flex items-center justify-between gap-2">
                         <div className="flex items-center gap-x-2 gap-y-1 flex-wrap min-w-0 text-xs text-neutral-500">
                           <span className="whitespace-nowrap">{formatTimeAgo(task.createdAt)}</span>
+                          {!pinned && isTaskWaiting(task, scoringNow) && <span>Waiting</span>}
                           {pinned && (
                             <span className="inline-flex items-center gap-1 text-neutral-300 font-medium">
                               <Pin size={11} /> Pinned
@@ -3140,7 +3218,7 @@ export default function App() {
                             </span>
                           )}
                           {(task.tags || []).map((t) => (
-                            <span key={t} className="text-neutral-400 bg-neutral-900 px-1.5 py-0.5 rounded-md border border-neutral-800 leading-none">
+                            <span key={t} className="max-w-full truncate text-neutral-400 bg-neutral-900 px-1.5 py-0.5 rounded-md border border-neutral-800 leading-none">
                               #{t}
                             </span>
                           ))}
@@ -3197,7 +3275,7 @@ export default function App() {
                 })}
 
                 {/* Waiting tasks are parked out of the feed */}
-                {waitingTasks.length > 0 && (
+                {!showAllOpen && !feedQuery.trim() && waitingTasks.length > 0 && (
                   <button
                     onClick={() => {
                       setDirectoryFilter('active');
@@ -3228,9 +3306,9 @@ export default function App() {
                   <div className="bg-neutral-950 border border-dashed border-neutral-800 rounded-2xl p-10 text-center flex flex-col items-center justify-center gap-3">
                     <CheckCircle2 size={32} className="text-neutral-600" />
                     <div>
-                      <h3 className="font-bold text-white text-base">Your feed is clear</h3>
+                      <h3 className="font-bold text-white text-base">{feedQuery.trim() ? 'No matching tasks' : 'Your feed is clear'}</h3>
                       <p className="text-sm text-neutral-500 mt-1 max-w-sm">
-                        Capture a task, voice memo, or screenshot above. Important tasks float here automatically.
+                        {feedQuery.trim() ? 'Try fewer words, a checklist step or a #tag.' : 'Add a thought above. Use the options button for a voice memo or file.'}
                       </p>
                     </div>
                   </div>

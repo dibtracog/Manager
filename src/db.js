@@ -341,10 +341,11 @@ export async function getTaskFromDB(id) {
   }
 }
 
-export async function saveTaskToDB(task) {
+export async function saveTaskToDB(task, { strict = false } = {}) {
   try {
     await saveRecord(STORE_NAME, task, externalizeTask);
   } catch (err) {
+    if (strict) throw err;
     console.error('Failed to save task to IndexedDB', err);
   }
 }
@@ -411,10 +412,11 @@ export async function getVaultAssetFromDB(id) {
   }
 }
 
-export async function saveVaultAssetToDB(asset) {
+export async function saveVaultAssetToDB(asset, { strict = false } = {}) {
   try {
     await saveRecord(VAULT_STORE, asset, externalizeVault);
   } catch (err) {
+    if (strict) throw err;
     console.error('Failed to save vault asset', err);
   }
 }
